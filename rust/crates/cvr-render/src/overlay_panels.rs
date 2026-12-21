@@ -2003,6 +2003,11 @@ fn draw_live_controls_foveated(
         }
         if any_eye_tracked && region_tracking != 0 {
             ui::text_disabled(eye_gaze_status_text(gaze_status.state), &[]);
+        } else if crate::eye_gaze::scanner_enabled() {
+            let scanner_state = crate::eye_gaze::scanner_tracking_state();
+            if scanner_state != crate::eye_gaze::TrackingState::Unavailable {
+                ui::text_disabled(eye_gaze_status_text(scanner_state), &[]);
+            }
         }
         if foveated.mode != 0 && status.evaluations != 0 {
             ui::text(
@@ -2083,6 +2088,7 @@ fn draw_live_controls_foveated(
         changed |= ui::checkbox(c"Show region boundary", &mut foveated.show_boundary);
         tooltip_allow_disabled(c"Draws a red outline around the full-quality center region when Foveated DLSS or FSR is active.");
         ui::end_disabled();
+        ui::text_disabled(c"Eye-tracked scanner & target lock button: Controls -> Scanner & Eye Tracking", &[]);
         ui::rec_section_end();
     }
     changed |= crate::neural_render::draw_foveated_controls();
@@ -3059,6 +3065,62 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
         ui::tooltip(
             c"Hold Y: opens the real-time VR wheel in front of you to pick weapons, arm cyberware, grenades or healing items.\nOff: uses the game's built-in slow-motion wheel.",
         );
+        ui::rec_section_end();
+    }
+
+    if ui::collapsing_header(c"SCANNER & EYE TRACKING", DEFAULT_OPEN) {
+        let mut scanner_gaze = i32::from(crate::eye_gaze::scanner_enabled());
+        if checkbox_int(c"Eye-tracked scanner", &mut scanner_gaze) {
+            crate::eye_gaze::set_scanner_enabled(scanner_gaze != 0);
+            changed = true;
+        }
+        ui::tooltip(c"Aims the Kiroshi scanner along your OpenXR eye gaze when available, falling back seamlessly to head tracking otherwise. Does not affect foveated rendering, which always follows live eye gaze.");
+        let scanner_state = crate::eye_gaze::scanner_tracking_state();
+        ui::text_disabled(eye_gaze_status_text(scanner_state), &[]);
+
+        ui::begin_disabled(scanner_gaze == 0);
+        let mut lock_btn = crate::eye_gaze::scanner_lock_button();
+        if ui::combo(
+            c"Scanner target lock button",
+            &mut lock_btn,
+            &[
+                c"A / Cross (Jump - Recommended)",
+                c"B / Circle",
+                c"Left Trigger (LT tap)",
+                c"Right Trigger (RT)",
+                c"Right Stick Click (R3)",
+                c"Right Grip",
+                c"Left Grip",
+                c"Disabled (Live gaze only)",
+            ],
+        ) {
+            crate::eye_gaze::set_scanner_lock_button(lock_btn);
+            changed = true;
+        }
+        tooltip_allow_disabled(c"Press while scanning with eye tracking to lock the target in place so you can look away to read scan info; press again to unlock and re-engage live eye gaze.\nDefault A / Cross deactivates Jump only while scanning (mid-air jump -> scan -> close -> land still works).");
+        if scanner_gaze != 0 {
+            #[cfg(feature = "rust-build")]
+            let (trigger_tag, stick_tab, scan_zoom) = unsafe {
+                (
+                    core::ptr::read_volatile(&raw const crate::input_exports::CyberpunkVR_ScannerTriggerTag) != 0,
+                    core::ptr::read_volatile(&raw const crate::input_exports::CyberpunkVR_ScannerStickTab) != 0,
+                    core::ptr::read_volatile(&raw const crate::input_exports::CyberpunkVR_ScannerZoom) != 0,
+                )
+            };
+            #[cfg(not(feature = "rust-build"))]
+            let (trigger_tag, stick_tab, scan_zoom) = (false, true, true);
+
+            if let Some(warn) = crate::eye_gaze::scanner_lock_conflict_warning(
+                lock_btn,
+                st.xrWeaponGripHold != 0,
+                trigger_tag,
+                stick_tab,
+                scan_zoom,
+            ) {
+                ui::text_colored([1.0, 0.78, 0.25, 1.0], c"%s", &[Arg::S(warn.as_ptr())]);
+            }
+        }
+        ui::end_disabled();
         ui::rec_section_end();
     }
 

@@ -12,6 +12,7 @@ cvr-crt = { path = "../cvr-crt" }
 cvr-engine = { path = "../cvr-engine" }
 cvr-gpu = { path = "../cvr-gpu" }
 cvr-host = { path = "../cvr-host" }
+cvr-input = { path = "../cvr-input" }
 cvr-settings = { path = "../cvr-settings" }
 cvr-xr = { path = "../cvr-xr" }
 openxr-sys = "0.14"

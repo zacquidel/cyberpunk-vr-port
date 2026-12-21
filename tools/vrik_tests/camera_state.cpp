@@ -172,6 +172,8 @@ void cvr_cpp_telemetry_locate(uint32_t,uint64_t,float) {}
 bool cvr_cpp_remote_cam_on() { return g_remoteCamOn.load()!=0; }
 uint64_t cvr_cpp_takeover_entity_id() { return g_takeoverEntityId.load(); }
 float cvr_cpp_gaze_tangent_y() { return cvr::gaze::Read().tangentY; }
+bool cvr_cpp_scanner_eye_gaze(float*) { return false; }
+int cvr_cpp_scanner_lock_button() { return 0; }
 uintptr_t cvr_mounted_vehicle_identity() { return testMountedVehicle; }
 bool cvr_cpp_is_tank(uintptr_t) { testCameraCalls.push_back(600);return testIsTank; }
 void cvr_cpp_camera_offsets(float* out) {

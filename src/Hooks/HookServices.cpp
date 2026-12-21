@@ -217,6 +217,8 @@ uint64_t cvr_cpp_takeover_entity_id() { return g_takeoverEntityId.load(std::memo
 #endif
 #if !CVR_RUST_VRIK   // unused by the Rust build
 float cvr_cpp_gaze_tangent_y() { return cvr::gaze::Read().tangentY; }
+bool cvr_cpp_scanner_eye_gaze(float*) { return false; }
+int cvr_cpp_scanner_lock_button() { return 0; }
 #endif
 // The tank hooks' (src/Hooks/PanzerSteering.cpp / PanzerWeaponAim.cpp, or rust/crates/cvr-rig/src/vrik/panzer.rs): the
 // mounted vehicle and whether it is a tank (RTTI).

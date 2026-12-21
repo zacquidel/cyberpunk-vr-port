@@ -1332,5 +1332,6 @@ pub mod cyberware_hold {
         }
     }
 }
+pub mod scanner_gaze;
 #[cfg(test)]
 mod tests;

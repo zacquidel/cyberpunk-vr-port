@@ -154,6 +154,32 @@ pub extern "C" fn cvr_cpp_gaze_head_look(on: bool) {
 pub extern "C" fn cvr_cpp_gaze_canvas_offset(height: f32, design_scale: f32) -> f32 {
     if height > 0.0 && design_scale > 0.0 { -gaze_center().1 * height * 0.5 / design_scale } else { 0.0 }
 }
+/// Live head-space eye-gaze unit ray `[x, y, z]` (`+X` right, `+Y` up, `-Z` forward) for Kiroshi scanner targeting.
+/// Returns `true` iff `xr_eye_tracked_scanner` is enabled and OpenXR eye gaze is actively driving (`Active` or
+/// `HoldingBlink`). Reads the scanner's isolated gaze consumer and never touches foveated rendering state.
+///
+/// # Safety
+/// `out_dir` is null or points to three writable `f32` values.
+#[no_mangle]
+pub unsafe extern "C" fn cvr_cpp_scanner_eye_gaze(out_dir: *mut f32) -> bool {
+    let Some(dir) = crate::eye_gaze::scanner_gaze_dir() else {
+        return false;
+    };
+    if !out_dir.is_null() {
+        // SAFETY: caller provides a 3-float output buffer.
+        unsafe {
+            *out_dir = dir[0];
+            *out_dir.add(1) = dir[1];
+            *out_dir.add(2) = dir[2];
+        }
+    }
+    true
+}
+/// Configured button index (`0..=7`) for toggling eye-tracked scanner target lock (`xr_eye_scanner_lock_button`).
+#[no_mangle]
+pub extern "C" fn cvr_cpp_scanner_lock_button() -> i32 {
+    crate::eye_gaze::scanner_lock_button()
+}
 
 // ---- sharpen::UpscalerGate (formerly include/Render/SharpenPolicy.hpp's inline gameUpscaler): whether the game's own
 // upscaler is DLSS, and its quality, so CAS sharpening stays off over DLSS without a known non-DLAA quality.

@@ -106,6 +106,7 @@ pub mod scene_owns_camera;
 pub mod rtti_call;
 pub mod save_file;
 pub mod save_looks;
+pub mod scanner_gaze;
 pub mod rig;
 pub mod seamless_loading;
 pub mod settings_res;

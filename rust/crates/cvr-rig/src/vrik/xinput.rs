@@ -559,6 +559,7 @@ struct Merge {
     scene_exit_jump_suppress_until: u64,
     menu_back_was_down: bool,
     menu_back_suppress_until_release: bool,
+    scan_lock: super::scanner_gaze::ScannerLockInput,
 }
 static MERGE: LazyLock<Mutex<Merge>> = LazyLock::new(|| Mutex::new(Merge { clicks_seen: -1, right_grip_why: -1, ..Merge::default() }));
 
@@ -748,6 +749,8 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     if cvr_cpp_vrui_captures_input() {
         m.close_trigger_route();
         m.scanner_latch = false;
+        super::scanner_gaze::on_scanner_inactive();
+        m.scan_lock.reset();
         st.pad = Gamepad::default();
         cvr_cpp_set_look_stick_x(0.0);
         cvr_cpp_swimming_reset_input();
@@ -903,6 +906,8 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     if keypad_input || (CyberpunkVR_InputDefaultInUi != 0 && (menu_mode != 0 || in_braindance || bd_active)) {
         m.close_trigger_route();
         m.scanner_latch = false;
+        super::scanner_gaze::on_scanner_inactive();
+        m.scan_lock.reset();
         st.pad.buttons |= vr.buttons;
         if !keypad_input && (in_braindance || !bd_active) {
             st.pad.buttons |= grip_shoulders;
@@ -1012,7 +1017,21 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     let wire_owns_grip = physical_cyberware && cyberware_kind == 3 && !on_ladder;
     let scanner_vision = cvr_input_scanner_vision();
     let scanner_active = scanner_vision == 1 && menu_mode == 0;
-    let scanner_steals_rt = scanner_active && CyberpunkVR_ScannerTriggerTag != 0 && !g_isInVehicle;
+    let scanner_gaze_lock_btn = super::scanner_gaze::lock_button();
+    let scanner_gaze_lock_active = scanner_active
+        && gameplay_screen
+        && !ui_popup_open
+        && !menu_capture
+        && !in_braindance
+        && !bd_active
+        && !device_takeover
+        && !cvr_cpp_lobby_world_shown()
+        && scanner_gaze_lock_btn != super::scanner_gaze::LOCK_BTN_DISABLED
+        && super::scanner_gaze::is_eye_gaze_active_or_locked();
+    let scanner_lock_owns_rt = scanner_gaze_lock_active && scanner_gaze_lock_btn == super::scanner_gaze::LOCK_BTN_RT;
+    let scanner_lock_owns_r3 = scanner_gaze_lock_active && scanner_gaze_lock_btn == super::scanner_gaze::LOCK_BTN_R3;
+    let scanner_lock_owns_a = scanner_gaze_lock_active && scanner_gaze_lock_btn == super::scanner_gaze::LOCK_BTN_A;
+    let scanner_steals_rt = (scanner_active && CyberpunkVR_ScannerTriggerTag != 0 && !g_isInVehicle) || scanner_lock_owns_rt;
     let firearm_trigger = g_VRBind == 4
         && gameplay_screen
         && !ui_popup_open
@@ -1094,23 +1113,23 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
             let y_down = vr.buttons & 0x8000 != 0;
             if CyberpunkVR_ScannerTriggerTag != 0 && !g_isInVehicle {
                 let rt_down = if m.rt_was_down { vr.right_trigger > 0.35 } else { vr.right_trigger > 0.65 };
-                if rt_down && !m.rt_was_down {
+                if !scanner_lock_owns_rt && rt_down && !m.rt_was_down {
                     m.tag_until = now + pulse_ms;
                 }
                 m.rt_was_down = rt_down;
-                if CyberpunkVR_ScannerStickTab != 0 {
+                if CyberpunkVR_ScannerStickTab != 0 && !scanner_lock_owns_r3 {
                     if r3_down && !m.r3_was_down {
                         m.tab_until = now + pulse_ms;
                     }
                     m.r3_was_down = r3_down;
                 } else {
-                    m.r3_was_down = false;
+                    m.r3_was_down = r3_down;
                 }
                 m.y_was_down = false;
             } else {
                 m.rt_was_down = false;
                 // R3 click tags the scanned target (native Tag_Button); Y switches the scanner tab.
-                if r3_down && !m.r3_was_down {
+                if !scanner_lock_owns_r3 && r3_down && !m.r3_was_down {
                     m.tag_until = now + pulse_ms;
                 }
                 m.r3_was_down = r3_down;
@@ -1135,6 +1154,57 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         scan_apply = now < m.apply_until;
         scan_tag = now < m.tag_until;
         scan_tab = now < m.tab_until;
+    }
+
+    // ---- SCANNER EYE-GAZE TARGET LOCK (configurable in Controls -> Scanner & Eye Tracking, default A / Cross):
+    // Default A/Cross deactivates Jump while scanning with eye tracking so pressing it locks/unlocks the gazed target,
+    // letting the player look away to read scan info while foveated rendering keeps tracking live gaze.
+    // Mid-air jumps remain unaffected: opening the scanner mid-air requires a fresh press after release,
+    // and closing the scanner while the button is still held suppresses its normal action until release.
+    {
+        use super::scanner_gaze as sg;
+        if !scanner_active {
+            sg::on_scanner_inactive();
+        }
+        let down = match scanner_gaze_lock_btn {
+            sg::LOCK_BTN_A => vr.buttons & 0x1000 != 0,
+            sg::LOCK_BTN_B => vr.buttons & 0x2000 != 0,
+            sg::LOCK_BTN_LT => m.scan_lock.analog_down(vr.left_trigger),
+            sg::LOCK_BTN_RT => m.scan_lock.analog_down(vr.right_trigger),
+            sg::LOCK_BTN_R3 => vr.buttons & 0x0080 != 0,
+            sg::LOCK_BTN_RIGHT_GRIP => m.scan_lock.analog_down(vr.right_grip),
+            sg::LOCK_BTN_LEFT_GRIP => m.scan_lock.analog_down(vr.left_grip),
+            _ => false,
+        };
+        let lt_zoom_moved = CyberpunkVR_ScannerZoom != 0 && vr.right_thumb_y.abs() > 0.30;
+        let step = m.scan_lock.step(scanner_gaze_lock_active, scanner_gaze_lock_btn, down, lt_zoom_moved, tick());
+        if step.suppress_button {
+            match scanner_gaze_lock_btn {
+                sg::LOCK_BTN_A => st.pad.buttons &= !0x1000,
+                sg::LOCK_BTN_B => st.pad.buttons &= !0x2000,
+                sg::LOCK_BTN_R3 => st.pad.buttons &= !0x0080,
+                sg::LOCK_BTN_RT => rt = 0,
+                _ => {}
+            }
+        }
+        if step.toggle {
+            if let Some(locked) = sg::toggle_lock() {
+                let left_hand_btn = matches!(scanner_gaze_lock_btn, sg::LOCK_BTN_LT | sg::LOCK_BTN_LEFT_GRIP);
+                let swaps_hand = match scanner_gaze_lock_btn {
+                    sg::LOCK_BTN_A | sg::LOCK_BTN_B => left_handed && trades_buttons(lc.left_handed_bindings),
+                    sg::LOCK_BTN_R3 => left_handed && trades_sticks(lc.left_handed_bindings),
+                    sg::LOCK_BTN_LT | sg::LOCK_BTN_RT | sg::LOCK_BTN_RIGHT_GRIP | sg::LOCK_BTN_LEFT_GRIP => left_handed,
+                    _ => false,
+                };
+                let is_left = left_hand_btn ^ swaps_hand;
+                let hand = if is_left { super::haptics::LEFT } else { super::haptics::RIGHT };
+                if locked {
+                    super::haptics::play_envelope(hand, 2, [(0.45, 22.0), (0.0, 0.0), (0.0, 0.0)]);
+                } else {
+                    super::haptics::play_envelope(hand, 2, [(0.20, 14.0), (0.0, 22.0), (0.14, 14.0)]);
+                }
+            }
+        }
     }
 
     cvr_cpp_xr_set_shared_slot(30, if vr.right_trigger > 0.5 { 1.0 } else { 0.0 });
@@ -1253,7 +1323,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         } else if g_VRBind == 4 && gameplay_screen && !g_isInVehicle && !g_hasWeaponEquipped && !device_takeover {
             st.pad.right_trigger = 0; // empty-hand RT is a finger gesture
         }
-        if scanner_active && CyberpunkVR_ScannerTriggerTag != 0 && !g_isInVehicle {
+        if (scanner_active && CyberpunkVR_ScannerTriggerTag != 0 && !g_isInVehicle) || scanner_lock_owns_rt {
             st.pad.right_trigger = 0;
         }
     }
@@ -1755,7 +1825,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     }
     // A CONFIRMS A DIALOGUE LINE WHILE MOUNTED, on the edge.
     if CyberpunkVR_VehicleDialogConfirmOnA != 0 {
-        let a_down = vehicle_buttons.confirm_on_a && gameplay_screen && vr.buttons & 0x1000 != 0;
+        let a_down = vehicle_buttons.confirm_on_a && gameplay_screen && !scanner_lock_owns_a && vr.buttons & 0x1000 != 0;
         if a_down && !m.a_was {
             synth |= 0x4000;
         }
@@ -1850,7 +1920,8 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         && CyberpunkVR_CarryLeft == 0
         && !WEAPON_LOOSE.load(Ordering::Relaxed)
         && !(physical_cyberware && !device_takeover)
-        && !(scanner_active && CyberpunkVR_ScannerTriggerTag != 0);
+        && !(scanner_active && CyberpunkVR_ScannerTriggerTag != 0)
+        && !scanner_lock_owns_rt;
     // If a fast tap was buffered while physically held or released within 90 ms, keep FINGER_ACTION live so SemiAutoDecisions fires immediately!
     let buffered = m.finger_action.sample_buffered(break_token, weapon_source, route_open, now);
     FINGER_ACTION.store(buffered, Ordering::Release);

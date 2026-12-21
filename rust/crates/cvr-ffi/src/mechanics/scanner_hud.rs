@@ -53,6 +53,9 @@ struct Scan {
     chips: Option<(WeakHandle, WeakHandle)>,
     /// Seconds to each pending re-apply.
     reapply: Vec<f64>,
+    /// Subtle `[ TARGET LOCKED ]` HUD badge on the scanner frame while eye-gaze lock is held.
+    lock_badge: Option<WeakHandle>,
+    last_locked: bool,
 }
 // SAFETY: the handles are made, used and dropped on the game's main thread (the script hooks, the mechanics' tick).
 unsafe impl Send for Scan {}
@@ -502,10 +505,13 @@ fn panel_action(call: &mut Call) {
         call.set_result_bool(false);
     }
 }
-/// scannerDetailsGameController.OnScannedObjectChanged: the editor's key listened for only while scanning.
+/// scannerDetailsGameController.OnScannedObjectChanged: the editor's key listened for only while scanning,
+/// and the scanned EntityID forwarded to eye-gaze target lock so moving NPCs/vehicles stay tracked when locked.
 fn scanned_changed(call: &mut Call) {
     let c = call.this();
-    let scanning = call.arg_u64(0) != 0;
+    let entity_id = call.arg_u64(0);
+    cvr_rig::vrik::scanner_gaze::note_scanned_entity(entity_id);
+    let scanning = entity_id != 0;
     register_own_root(1, &c);
     let panel = with(|s| lock(&s.panel));
     if scanning {
@@ -523,6 +529,64 @@ fn scanned_changed(call: &mut Call) {
         }
         with(|s| s.listening = false);
     }
+}
+
+/// Resolves a scanned entity's live world position via `ScriptGameInstance.FindEntityByID` + `GetWorldPosition`.
+fn entity_world_pos(id: u64) -> Option<[f32; 3]> {
+    if id == 0 {
+        return None;
+    }
+    let f = crate::script_call::native_class_function("ScriptGameInstance", "FindEntityByID")?;
+    let g = crate::script_call::game_instance();
+    // SAFETY: ScriptGameInstance.FindEntityByID(game, EntityID).
+    let ent = unsafe {
+        crate::script_call::invoke_handle(
+            core::ptr::null_mut(),
+            f,
+            &[Value::Ptr((&g as *const crate::script_call::GameInstance).cast()), Value::U64(id)],
+        )
+    }
+    .filter(|h| !h.is_null())?;
+    // SAFETY: live Entity handle.
+    let v = unsafe { crate::script_call::method::<[f32; 4]>(ent.instance, "GetWorldPosition", &[]) }?;
+    if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+        Some([v[0], v[1], v[2]])
+    } else {
+        None
+    }
+}
+
+/// Lazily attaches and toggles the subtle `[ TARGET LOCKED ]` indicator at the top-centre of the scanner frame.
+fn sync_lock_badge(locked: bool) {
+    let (prev, existing) = with(|s| (s.last_locked, lock(&s.lock_badge)));
+    if locked == prev && (!locked || !existing.is_null()) {
+        return;
+    }
+    let badge = if !existing.is_null() {
+        existing
+    } else if locked {
+        let parent = root(0);
+        if parent.is_null() || !super::menu_rt::is_a(&parent, "inkCompoundWidget") {
+            return;
+        }
+        let b = ink::text(&parent, 0.0, 0.0, 420.0, 38.0, "[ TARGET LOCKED ]", 28.0, YELLOW, "centre", false, Some("Semi-Bold"));
+        if b.is_null() {
+            return;
+        }
+        if let Some(a) = crate::script_call::enum_value("inkEAnchor", "TopCenter") {
+            ink::call(&b, "SetAnchor", &[Value::U64(a as u64)]);
+        }
+        ink::v2(&b, "SetAnchorPoint", 0.5, 0.0);
+        ink::move_to(&b, 0.0, 96.0);
+        ink::opacity(&b, 0.92);
+        with(|s| s.lock_badge = Some(WeakHandle::from_handle(&b)));
+        b
+    } else {
+        with(|s| s.last_locked = false);
+        return;
+    };
+    ink::visible(&badge, locked);
+    with(|s| s.last_locked = locked);
 }
 
 /// The hooks, in reds_hooks' table.
@@ -544,8 +608,15 @@ pub(super) const HOOKS: [(&str, &str, crate::script_hooks::Kind, crate::script_h
     ]
 };
 
-/// Every frame: the pending re-applies, and the self-test.
+/// Every frame: the pending re-applies, locked-target world tracking, lock badge visibility, and the self-test.
 pub(super) fn tick(dt: f64) {
+    let locked_id = cvr_rig::vrik::scanner_gaze::locked_entity_id();
+    if locked_id != 0 {
+        let pos = entity_world_pos(locked_id);
+        cvr_rig::vrik::scanner_gaze::update_locked_entity_position(locked_id, pos, dt);
+    }
+    sync_lock_badge(cvr_rig::vrik::scanner_gaze::is_locked());
+
     let due = with(|s| {
         if s.reapply.is_empty() {
             return false;

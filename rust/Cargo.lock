@@ -163,6 +163,7 @@ dependencies = [
  "cvr-engine",
  "cvr-gpu",
  "cvr-host",
+ "cvr-input",
  "cvr-settings",
  "cvr-xr",
  "openxr-sys",

@@ -728,30 +728,53 @@ pub unsafe extern "C" fn Hooked_WaTargetingUpdate(rcx: usize, rdx: usize, r8: us
             CyberpunkVR_SmartBarrelState.store(-21, Ordering::Relaxed);
             if player != 0 {
                 if let Some(entity) = read::<u64>(player + 0x48) {
+                    let mut centered = false;
+                    let mut smart_state = 0;
+                    let scanner_vision = super::xinput::cvr_input_scanner_vision();
+                    let scanner_active = scanner_vision == 1 && !cvr_cpp_device_cam_active();
+                    let mut scanner_gaze_used = false;
+                    if scanner_active {
+                        if targeting_owned(rcx, player, entity) {
+                            let pose: [f32; 8] = rd(rcx + TARGETING_CAMERA_TRANSFORM);
+                            let cam_pos = [pose[0], pose[1], pose[2]];
+                            let cam_quat = [pose[4], pose[5], pose[6], pose[7]];
+                            if let Some(gaze_world) = super::scanner_gaze::resolve_targeting_dir(cam_pos, cam_quat) {
+                                let along = aim_targeting_along(rcx, player, entity, &gaze_world);
+                                if along == AIM_APPLIED {
+                                    centered = true;
+                                    scanner_gaze_used = true;
+                                } else if along == AIM_OPPOSITE {
+                                    super::scanner_gaze::unlock_if_opposite();
+                                }
+                            }
+                        }
+                    } else if scanner_vision == 0 {
+                        super::scanner_gaze::on_scanner_inactive();
+                    }
                     // A DRAWN SMART GUN LOCKS ALONG ITS BARREL (aim_targeting_along). The flag and the muzzle both come
                     // from the weapon mechanic once a frame; a stale pair falls back to the head gaze, so holstering or
                     // a paused mechanic never leaves the cone on the gun.
-                    let mut centered = false;
-                    let mut smart_state = 0;
-                    let smart_at = super::provider::SMART_WEAPON_STAMP_MS.load(Ordering::Relaxed);
-                    let barrel_at = PERK_SCALES.barrel_target_stamp_ms.load(Ordering::Relaxed);
-                    let now = windows_sys::Win32::System::SystemInformation::GetTickCount64();
-                    let smart_live = CyberpunkVR_SmartLockBarrel.load(Ordering::Relaxed) != 0 && smart_at != 0 && now.wrapping_sub(smart_at) < 250;
-                    let barrel_live = CyberpunkVR_SmartLockBarrel.load(Ordering::Relaxed) != 0 && barrel_at != 0 && now.wrapping_sub(barrel_at) < 250;
-                    if smart_live || barrel_live {
-                        let q = super::provider::muzzle_q();
-                        smart_state = 2;
-                        if q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3] > 0.5 {
-                            let barrel = [2.0 * (q[0] * q[1] - q[2] * q[3]), 1.0 - 2.0 * (q[0] * q[0] + q[2] * q[2]), 2.0 * (q[1] * q[2] + q[0] * q[3])];
-                            let along = aim_targeting_along(rcx, player, entity, &barrel);
-                            smart_state = along;
-                            centered = along == AIM_APPLIED;
-                            if centered && smart_live {
-                                CyberpunkVR_SmartBarrelUpdates.fetch_add(1, Ordering::Relaxed);
+                    if !scanner_gaze_used {
+                        let smart_at = super::provider::SMART_WEAPON_STAMP_MS.load(Ordering::Relaxed);
+                        let barrel_at = PERK_SCALES.barrel_target_stamp_ms.load(Ordering::Relaxed);
+                        let now = windows_sys::Win32::System::SystemInformation::GetTickCount64();
+                        let smart_live = CyberpunkVR_SmartLockBarrel.load(Ordering::Relaxed) != 0 && smart_at != 0 && now.wrapping_sub(smart_at) < 250;
+                        let barrel_live = CyberpunkVR_SmartLockBarrel.load(Ordering::Relaxed) != 0 && barrel_at != 0 && now.wrapping_sub(barrel_at) < 250;
+                        if smart_live || barrel_live {
+                            let q = super::provider::muzzle_q();
+                            smart_state = 2;
+                            if q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3] > 0.5 {
+                                let barrel = [2.0 * (q[0] * q[1] - q[2] * q[3]), 1.0 - 2.0 * (q[0] * q[0] + q[2] * q[2]), 2.0 * (q[1] * q[2] + q[0] * q[3])];
+                                let along = aim_targeting_along(rcx, player, entity, &barrel);
+                                smart_state = along;
+                                centered = along == AIM_APPLIED;
+                                if centered && smart_live {
+                                    CyberpunkVR_SmartBarrelUpdates.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
+                        } else {
+                            store_last_smart_barrel(None);
                         }
-                    } else {
-                        store_last_smart_barrel(None);
                     }
                     CyberpunkVR_SmartBarrelState.store(smart_state, Ordering::Relaxed);
                     if !centered {
@@ -770,6 +793,8 @@ pub unsafe extern "C" fn Hooked_WaTargetingUpdate(rcx: usize, rdx: usize, r8: us
                     }
                 }
             }
+        } else {
+            super::scanner_gaze::on_scanner_inactive();
         }
         result
     }

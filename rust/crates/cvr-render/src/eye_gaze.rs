@@ -551,6 +551,162 @@ static VRCAM_PENDING_MAIN: AtomicBool = AtomicBool::new(false);
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|p| p.into_inner())
 }
+
+/// Default for `xr_eye_tracked_scanner`: auto-enabled whenever OpenXR eye tracking is available,
+/// falling back seamlessly to head tracking otherwise.
+pub const SCANNER_DEFAULT_ENABLED: bool = true;
+
+/// Configurable button choices for `xr_eye_scanner_lock_button` (re-exported from `cvr_input::scanner_gaze`).
+pub use cvr_input::scanner_gaze::{
+    lock_button_conflict_warning as scanner_lock_conflict_warning,
+    normalize_lock_button as normalize_scanner_lock_button, DEFAULT_LOCK_BUTTON as SCANNER_DEFAULT_LOCK_BUTTON,
+    LOCK_BTN_A as SCANNER_LOCK_BTN_A, LOCK_BTN_B as SCANNER_LOCK_BTN_B,
+    LOCK_BTN_DISABLED as SCANNER_LOCK_BTN_DISABLED, LOCK_BTN_LEFT_GRIP as SCANNER_LOCK_BTN_LEFT_GRIP,
+    LOCK_BTN_LT as SCANNER_LOCK_BTN_LT, LOCK_BTN_MAX as SCANNER_LOCK_BTN_MAX,
+    LOCK_BTN_R3 as SCANNER_LOCK_BTN_R3, LOCK_BTN_RIGHT_GRIP as SCANNER_LOCK_BTN_RIGHT_GRIP,
+    LOCK_BTN_RT as SCANNER_LOCK_BTN_RT,
+};
+
+/// Independent eye-gaze consumer for Kiroshi scanner targeting.
+///
+/// Strictly isolated from foveated rendering's `STATE`, `GazeFilter`, and `NrHoldSmooth` so
+/// scanner targeting, locking, or disabling `xr_eye_tracked_scanner` never affects foveated DLSS,
+/// VRS, lighting, or Neural Rendering (which always follow live eye gaze). Also runs even when
+/// foveated rendering is disabled (`xr_eye_tracked_foveation=0`).
+struct ScannerGazeState {
+    enabled: bool,
+    pending_enabled: Option<bool>,
+    lock_button: i32,
+    pending_lock_button: Option<i32>,
+    filter: GazeFilter,
+    last_xr_seq: u64,
+    prev_xr_test_active: bool,
+    state: TrackingState,
+}
+
+impl ScannerGazeState {
+    const fn new() -> Self {
+        Self {
+            enabled: SCANNER_DEFAULT_ENABLED,
+            pending_enabled: None,
+            lock_button: SCANNER_DEFAULT_LOCK_BUTTON,
+            pending_lock_button: None,
+            filter: GazeFilter::new(),
+            last_xr_seq: 0,
+            prev_xr_test_active: false,
+            state: TrackingState::Unavailable,
+        }
+    }
+
+    fn reset_tracking(&mut self, idle_state: TrackingState) {
+        self.filter = GazeFilter::new();
+        self.last_xr_seq = 0;
+        self.prev_xr_test_active = false;
+        self.state = idle_state;
+    }
+}
+
+static SCANNER_STATE: Mutex<ScannerGazeState> = Mutex::new(ScannerGazeState::new());
+static SCANNER_LOCK_BUTTON_ATOMIC: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(SCANNER_DEFAULT_LOCK_BUTTON);
+fn scanner_state() -> std::sync::MutexGuard<'static, ScannerGazeState> {
+    SCANNER_STATE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Lock-free seqlock snapshot of the scanner's live head-space gaze ray so `Hooked_WaTargetingUpdate`
+/// and `cvr_xinput_merge` never contend on a mutex.
+#[repr(align(64))]
+struct ScannerGazePub {
+    seq: std::sync::atomic::AtomicU32,
+    active: AtomicBool,
+    dir_x: std::sync::atomic::AtomicU32,
+    dir_y: std::sync::atomic::AtomicU32,
+    dir_z: std::sync::atomic::AtomicU32,
+}
+
+static SCANNER_GAZE_PUB: ScannerGazePub = ScannerGazePub {
+    seq: std::sync::atomic::AtomicU32::new(0),
+    active: AtomicBool::new(false),
+    dir_x: std::sync::atomic::AtomicU32::new(0),
+    dir_y: std::sync::atomic::AtomicU32::new(0),
+    dir_z: std::sync::atomic::AtomicU32::new(0xBF80_0000), // -1.0f32
+};
+
+fn publish_scanner_gaze(active: bool, dir: [f32; 3]) {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    let s = SCANNER_GAZE_PUB.seq.load(Relaxed);
+    SCANNER_GAZE_PUB.seq.store(s.wrapping_add(1), Release);
+    SCANNER_GAZE_PUB.active.store(active, Relaxed);
+    SCANNER_GAZE_PUB.dir_x.store(dir[0].to_bits(), Relaxed);
+    SCANNER_GAZE_PUB.dir_y.store(dir[1].to_bits(), Relaxed);
+    SCANNER_GAZE_PUB.dir_z.store(dir[2].to_bits(), Relaxed);
+    SCANNER_GAZE_PUB.seq.store(s.wrapping_add(2), Release);
+}
+
+pub fn scanner_enabled() -> bool {
+    scanner_state().enabled
+}
+
+pub fn set_scanner_enabled(enabled: bool) {
+    let xr_snap = live_xr_snapshot();
+    let mut sg = scanner_state();
+    if sg.enabled != enabled {
+        log(&std::format!("[eye-gaze] eye-tracked scanner {}\n", if enabled { "on" } else { "off" }));
+        sg.enabled = enabled;
+        if !enabled {
+            let idle = openxr_idle_state(&xr_snap);
+            sg.reset_tracking(idle);
+            publish_scanner_gaze(false, [0.0, 0.0, -1.0]);
+        }
+    }
+}
+
+pub fn scanner_lock_button() -> i32 {
+    SCANNER_LOCK_BUTTON_ATOMIC.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn set_scanner_lock_button(button: i32) {
+    let button = normalize_scanner_lock_button(button);
+    let mut sg = scanner_state();
+    if sg.lock_button != button {
+        sg.lock_button = button;
+        SCANNER_LOCK_BUTTON_ATOMIC.store(button, std::sync::atomic::Ordering::Release);
+        log(&std::format!("[eye-gaze] scanner target lock button={button}\n"));
+    }
+}
+
+pub fn scanner_tracking_state() -> TrackingState {
+    scanner_state().state
+}
+
+/// Lock-free read of the scanner's live head-space gaze direction `[x, y, z]` (`+X` right, `+Y` up, `-Z` forward).
+/// Returns `Some(dir)` only while `xr_eye_tracked_scanner != 0` and OpenXR eye tracking is actively driving
+/// (`Active` or `HoldingBlink`).
+pub fn scanner_gaze_dir() -> Option<[f32; 3]> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    if !SCANNER_GAZE_PUB.active.load(Acquire) {
+        return None;
+    }
+    for _ in 0..3 {
+        let s1 = SCANNER_GAZE_PUB.seq.load(Acquire);
+        if (s1 & 1) != 0 {
+            continue;
+        }
+        let active = SCANNER_GAZE_PUB.active.load(Relaxed);
+        let dir = [
+            f32::from_bits(SCANNER_GAZE_PUB.dir_x.load(Relaxed)),
+            f32::from_bits(SCANNER_GAZE_PUB.dir_y.load(Relaxed)),
+            f32::from_bits(SCANNER_GAZE_PUB.dir_z.load(Relaxed)),
+        ];
+        core::sync::atomic::fence(Acquire);
+        if SCANNER_GAZE_PUB.seq.load(Relaxed) != s1 {
+            continue;
+        }
+        return if active { normalize_vec3(dir) } else { None };
+    }
+    None
+}
+
 fn log(text: &str) {
     cvr_host::log::write(text);
 }
@@ -641,11 +797,17 @@ pub fn status() -> Status {
 /// Seeds pending gaze settings with `DEFAULTS` before an INI parse pass so removed keys revert cleanly.
 pub fn seed_pending() {
     state().pending = Some(DEFAULTS);
+    let mut sg = scanner_state();
+    sg.pending_enabled = Some(SCANNER_DEFAULT_ENABLED);
+    sg.pending_lock_button = Some(SCANNER_DEFAULT_LOCK_BUTTON);
 }
 
 /// Clears any unapplied pending gaze settings when a poll aborts early.
 pub fn clear_pending() {
     state().pending = None;
+    let mut sg = scanner_state();
+    sg.pending_enabled = None;
+    sg.pending_lock_button = None;
 }
 
 /// One ini line into the pending gaze settings; false when it is not a gaze key.
@@ -653,9 +815,19 @@ pub fn clear_pending() {
 /// # Safety
 /// `line` is a C string.
 pub unsafe fn parse_setting(line: *const c_char) -> bool {
+    let mut number = 0i32;
+    // SAFETY: the caller's line; parsed before locking foveated STATE.
+    if unsafe { scan(line, c"xr_eye_tracked_scanner = %d", &[ptr(&mut number)]) } == 1 {
+        scanner_state().pending_enabled = Some(number != 0);
+        return true;
+    }
+    if unsafe { scan(line, c"xr_eye_scanner_lock_button = %d", &[ptr(&mut number)]) } == 1 {
+        scanner_state().pending_lock_button = Some(normalize_scanner_lock_button(number));
+        return true;
+    }
     let mut g = state();
     let mut s = g.pending.unwrap_or(g.settings);
-    let (mut number, mut amount) = (0i32, 0f32);
+    let mut amount = 0f32;
     // SAFETY: the caller's line; each field converted into its own type.
     let hit = unsafe {
         if scan(line, c"xr_eye_tracked_foveation = %d", &[ptr(&mut number)]) == 1
@@ -685,6 +857,16 @@ pub fn apply_pending() {
     if let Some(s) = pending {
         set_settings(s);
     }
+    let (pending_scanner, pending_btn) = {
+        let mut sg = scanner_state();
+        (sg.pending_enabled.take(), sg.pending_lock_button.take())
+    };
+    if let Some(enabled) = pending_scanner {
+        set_scanner_enabled(enabled);
+    }
+    if let Some(btn) = pending_btn {
+        set_scanner_lock_button(btn);
+    }
 }
 
 pub fn settings_text(s: Settings) -> std::ffi::CString {
@@ -695,18 +877,31 @@ pub fn settings_text(s: Settings) -> std::ffi::CString {
     )
 }
 
+pub fn scanner_settings_text(enabled: bool, lock_button: i32) -> std::ffi::CString {
+    format(
+        c"xr_eye_tracked_scanner=%d\nxr_eye_scanner_lock_button=%d\n",
+        &[Arg::I(enabled as i32), Arg::I(normalize_scanner_lock_button(lock_button))],
+    )
+}
+
 /// # Safety
 /// `file` is an open C runtime FILE.
 pub unsafe fn write_settings(file: *mut c_void, s: Settings) {
     // SAFETY: the caller's FILE.
-    unsafe { cvr_crt::fputs_to(file, &settings_text(s)) };
+    unsafe {
+        cvr_crt::fputs_to(file, &settings_text(s));
+        cvr_crt::fputs_to(file, &scanner_settings_text(SCANNER_DEFAULT_ENABLED, SCANNER_DEFAULT_LOCK_BUTTON));
+    }
 }
 
 /// # Safety
 /// `file` is an open C runtime FILE.
 pub unsafe fn write_current_settings(file: *mut c_void) {
     // SAFETY: the caller's FILE.
-    unsafe { write_settings(file, get_settings()) };
+    unsafe {
+        cvr_crt::fputs_to(file, &settings_text(get_settings()));
+        cvr_crt::fputs_to(file, &scanner_settings_text(scanner_enabled(), scanner_lock_button()));
+    }
 }
 
 fn tick_with_inputs(
@@ -1044,6 +1239,65 @@ pub fn clear_frame_latch() {
     HAS_FRAME_LATCH.store(false, Ordering::Release);
 }
 
+/// Advances the scanner's independent eye-gaze filter and publishes its lock-free head-space ray.
+/// Runs independently of foveated rendering (`xr_eye_tracked_foveation` / `NR_GAZE_WANTED`) and never mutates
+/// foveated `STATE`.
+fn tick_scanner_with_inputs(
+    sg: &mut ScannerGazeState,
+    now_us: u64,
+    xr_snap: &XrGazeSnapshot,
+    filter_cfg: Settings,
+) {
+    let idle = openxr_idle_state(xr_snap);
+    if !sg.enabled {
+        sg.reset_tracking(idle);
+        publish_scanner_gaze(false, [0.0, 0.0, -1.0]);
+        return;
+    }
+
+    if sg.prev_xr_test_active != xr_snap.test_active {
+        sg.filter = GazeFilter::new();
+        sg.last_xr_seq = 0;
+        sg.prev_xr_test_active = xr_snap.test_active;
+    }
+
+    let xr_fresh_window = xr_snap.sample_valid && now_us.saturating_sub(xr_snap.sample_us) <= XR_FRESH_US;
+    let xr_dup = xr_snap.sample_seq == sg.last_xr_seq || xr_snap.duplicate_sample;
+    let xr_has_fresh = xr_fresh_window && !xr_dup;
+    let xr_continuing = (xr_snap.bound_any || xr_snap.test_active) && sg.filter.has_direction();
+
+    if xr_has_fresh || xr_continuing {
+        if xr_fresh_window {
+            if !xr_dup {
+                sg.last_xr_seq = xr_snap.sample_seq;
+            }
+            sg.filter.update_us_with_hw_time(
+                true,
+                xr_snap.origin,
+                xr_snap.dir,
+                now_us,
+                xr_snap.sample_time_ns,
+                xr_dup,
+                filter_cfg,
+            );
+        } else {
+            sg.filter.update_us(false, [0.0; 3], [0.0, 0.0, -1.0], now_us, false, filter_cfg);
+        }
+    } else if sg.filter.has_direction() {
+        sg.filter.update_us(false, [0.0; 3], [0.0, 0.0, -1.0], now_us, false, filter_cfg);
+    }
+
+    if !sg.filter.has_direction() {
+        sg.state = idle;
+        publish_scanner_gaze(false, [0.0, 0.0, -1.0]);
+        return;
+    }
+
+    sg.state = sg.filter.state();
+    let driving = sg.state.is_driving();
+    publish_scanner_gaze(driving, sg.filter.direction());
+}
+
 /// Once per game Present: read the newest OpenXR eye-gaze snapshot and advance 3D filtering.
 pub fn tick() {
     let fnr = crate::foveated_nr::get_settings();
@@ -1056,15 +1310,20 @@ pub fn tick() {
     let xr_snap = live_xr_snapshot();
     let ipd = live_ipd();
     let windows = [rendered_window(0), rendered_window(1)];
-    let mut g = state();
-    tick_with_inputs(&mut g, now_us, &xr_snap, windows, ipd);
-    let strength = if fnr.gaze_smooth != 0 { fnr.gaze_smoothing / 100.0 } else { 0.0 };
-    let target = (g.status.valid && g.status.blend > 0.0).then_some(g.status.eye_uv);
-    g.nr_smooth.update(target, now_us, strength);
-    if !g.has_frame_latch {
-        g.nr_latched_live = g.nr_smooth.live;
-        g.nr_latched_centre = g.nr_smooth.centre;
-    }
+    let filter_cfg = {
+        let mut g = state();
+        tick_with_inputs(&mut g, now_us, &xr_snap, windows, ipd);
+        let strength = if fnr.gaze_smooth != 0 { fnr.gaze_smoothing / 100.0 } else { 0.0 };
+        let target = (g.status.valid && g.status.blend > 0.0).then_some(g.status.eye_uv);
+        g.nr_smooth.update(target, now_us, strength);
+        if !g.has_frame_latch {
+            g.nr_latched_live = g.nr_smooth.live;
+            g.nr_latched_centre = g.nr_smooth.centre;
+        }
+        g.settings
+    };
+    let mut sg = scanner_state();
+    tick_scanner_with_inputs(&mut sg, now_us, &xr_snap, filter_cfg);
 }
 
 /// Resolved foveated NR region centre for physical `eye` (`0 = left`, `1 = right`) as `[u, v]` of its rendered image,
@@ -1999,5 +2258,130 @@ mod tests {
                 assert!(!val.trim().is_empty(), "empty translation for {key:?} in {loc}");
             }
         }
+    }
+
+    #[test]
+    fn scanner_gaze_ini_and_foveation_isolation() {
+        let _guard = test_guard();
+        {
+            let mut sg = scanner_state();
+            *sg = ScannerGazeState::new();
+            publish_scanner_gaze(false, [0.0, 0.0, -1.0]);
+        }
+
+        // Defaults to enabled = true and lock button = A / Cross (0)
+        assert!(scanner_enabled());
+        assert_eq!(scanner_lock_button(), SCANNER_LOCK_BTN_A);
+        assert_eq!(
+            scanner_settings_text(true, SCANNER_LOCK_BTN_A).to_str().unwrap(),
+            "xr_eye_tracked_scanner=1\nxr_eye_scanner_lock_button=0\n"
+        );
+        assert_eq!(
+            scanner_settings_text(false, SCANNER_LOCK_BTN_B).to_str().unwrap(),
+            "xr_eye_tracked_scanner=0\nxr_eye_scanner_lock_button=1\n"
+        );
+
+        // INI parse/apply round-trip and revert to defaults when keys removed
+        let off = CString::new("xr_eye_tracked_scanner = 0").unwrap();
+        let btn = CString::new("xr_eye_scanner_lock_button = 4").unwrap();
+        seed_pending();
+        unsafe {
+            assert!(parse_setting(off.as_ptr()));
+            assert!(parse_setting(btn.as_ptr()));
+        }
+        apply_pending();
+        assert!(!scanner_enabled());
+        assert_eq!(scanner_lock_button(), SCANNER_LOCK_BTN_R3);
+
+        seed_pending();
+        apply_pending();
+        assert!(scanner_enabled());
+        assert_eq!(scanner_lock_button(), SCANNER_DEFAULT_LOCK_BUTTON);
+
+        // Out-of-range lock button clamps to default
+        set_scanner_lock_button(99);
+        assert_eq!(scanner_lock_button(), SCANNER_DEFAULT_LOCK_BUTTON);
+        set_scanner_lock_button(-3);
+        assert_eq!(scanner_lock_button(), SCANNER_DEFAULT_LOCK_BUTTON);
+
+        // Conflict warnings reflect active settings accurately
+        assert!(scanner_lock_conflict_warning(SCANNER_LOCK_BTN_A, true, false, true, true).is_none());
+        assert!(scanner_lock_conflict_warning(SCANNER_LOCK_BTN_B, true, false, true, true).is_none());
+        assert!(scanner_lock_conflict_warning(SCANNER_LOCK_BTN_DISABLED, true, false, true, true).is_none());
+        assert!(scanner_lock_conflict_warning(SCANNER_LOCK_BTN_R3, false, false, true, true)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("Tag Target"));
+        assert!(scanner_lock_conflict_warning(SCANNER_LOCK_BTN_R3, false, true, true, true)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("Switch Scanner Tab"));
+        assert!(scanner_lock_conflict_warning(SCANNER_LOCK_BTN_RIGHT_GRIP, true, false, true, true)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("Hold the gun by the grip"));
+        assert!(scanner_lock_conflict_warning(SCANNER_LOCK_BTN_LT, false, false, true, true)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("Scanner Zoom"));
+        assert!(scanner_lock_conflict_warning(SCANNER_LOCK_BTN_RT, false, false, true, true)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("firing weapons"));
+
+        // Works even when foveated eye tracking is OFF (xr_eye_tracked_foveation = 0)
+        let active_snap = XrGazeSnapshot {
+            extension_enabled: true,
+            instance_ready: true,
+            system_supported: true,
+            bound_checked: true,
+            bound_any: true,
+            sample_valid: true,
+            sample_seq: 7,
+            sample_us: 100_000,
+            dir: [0.2, 0.1, -0.9746794],
+            valid_samples: 7,
+            ..Default::default()
+        };
+        {
+            let mut g = state();
+            tick_with_inputs(&mut g, 100_000, &active_snap, [Some(sym_window()), Some(sym_window())], 0.064);
+            assert!(!g.status.valid, "foveated gaze must stay off when xr_eye_tracked_foveation=0");
+        }
+        {
+            let mut sg = scanner_state();
+            tick_scanner_with_inputs(&mut sg, 100_000, &active_snap, DEFAULTS);
+            assert_eq!(sg.state, TrackingState::Active);
+        }
+        let dir = scanner_gaze_dir().expect("scanner gaze must drive independently of foveated rendering");
+        assert!((dir[0] - 0.2).abs() < 1e-4 && (dir[1] - 0.1).abs() < 1e-4);
+
+        // Enabling foveated gaze and disabling scanner gaze leaves foveated gaze completely untouched
+        set_enabled(true);
+        {
+            let mut g = state();
+            tick_with_inputs(&mut g, 120_000, &active_snap, [Some(sym_window()), Some(sym_window())], 0.064);
+            assert!(g.status.valid);
+            assert_eq!(g.status.state, TrackingState::Active);
+        }
+        let fov_before = resolve_eye_center(0, [0.5, 0.5], 50.0, 50.0, 0.0, 0.0);
+        set_scanner_enabled(false);
+        assert!(scanner_gaze_dir().is_none());
+        let fov_after = resolve_eye_center(0, [0.5, 0.5], 50.0, 50.0, 0.0, 0.0);
+        assert_eq!(fov_before, fov_after, "disabling scanner gaze must never affect foveated rendering");
+
+        // Cleanup
+        {
+            let mut sg = scanner_state();
+            *sg = ScannerGazeState::new();
+            SCANNER_LOCK_BUTTON_ATOMIC.store(SCANNER_DEFAULT_LOCK_BUTTON, std::sync::atomic::Ordering::Release);
+            publish_scanner_gaze(false, [0.0, 0.0, -1.0]);
+        }
+        reset_global();
     }
 }
