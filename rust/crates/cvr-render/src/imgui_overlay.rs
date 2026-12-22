@@ -75,6 +75,7 @@ mod table {
         crate::overlay_crosshair::cvr_overlay_barrel_crosshair();
         crate::overlay_barrel::cvr_overlay_left_barrel_dot();
         crate::overlay_fbt_helpers::cvr_overlay_fbt_helpers();
+        crate::overlay_eye_cal::cvr_overlay_eye_cal();
         crate::overlay_telemetry::cvr_overlay_compact_ads_telemetry();
     }
     pub(super) static RT: OverlayRuntime = OverlayRuntime {

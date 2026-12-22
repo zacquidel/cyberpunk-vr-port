@@ -19,3 +19,4 @@ pub mod barrel_dot;
 pub mod hand_wire;
 pub mod sight_line;
 pub mod world_scale;
+pub mod eye_gaze_cal;

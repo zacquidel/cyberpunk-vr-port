@@ -7,13 +7,14 @@ use core::ffi::{c_char, c_void};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
+use cvr_camera::eye_gaze_cal::{self, Calibration};
 use cvr_crt::{cpp_clamp, format, ptr, scan, Arg};
 #[cfg(feature = "rust-build")]
-use cvr_xr::eye_gaze::XrGazeSnapshot;
+pub use cvr_xr::eye_gaze::XrGazeSnapshot;
 
 #[cfg(not(feature = "rust-build"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct XrGazeSnapshot {
+pub struct XrGazeSnapshot {
     pub extension_enabled: bool,
     pub instance_ready: bool,
     pub system_supported: bool,
@@ -80,7 +81,7 @@ pub struct FrustumTangents {
     pub up: f32,
 }
 
-/// `xr_eye_tracked_foveation`, `xr_eye_gaze_smoothing`, `xr_eye_gaze_deadzone`.
+/// `xr_eye_tracked_foveation`, `xr_eye_gaze_smoothing`, `xr_eye_gaze_deadzone`, and calibration parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub enabled: i32,
@@ -88,11 +89,42 @@ pub struct Settings {
     pub smoothing: f32,
     /// Fixation deadzone control (`deadband_deg = clamp(deadzone / 3.0, 0.0, 3.5)`).
     pub deadzone: f32,
+    /// 1 = apply eye-gaze calibration at the shared OpenXR input boundary; 0 = raw OpenXR gaze.
+    pub cal_enabled: i32,
+    /// Horizontal gaze calibration offset in degrees (`-25.0..=25.0`, `+` right).
+    pub cal_yaw_deg: f32,
+    /// Vertical gaze calibration offset in degrees (`-25.0..=25.0`, `+` up).
+    pub cal_pitch_deg: f32,
+    /// Horizontal gaze calibration angular gain (`0.50..=1.80`).
+    pub cal_scale_x: f32,
+    /// Vertical gaze calibration angular gain (`0.50..=1.80`).
+    pub cal_scale_y: f32,
 }
-const DEFAULTS: Settings = Settings { enabled: 0, smoothing: 0.50, deadzone: 1.5 };
+const DEFAULTS: Settings = Settings {
+    enabled: 0,
+    smoothing: 0.50,
+    deadzone: 1.5,
+    cal_enabled: 1,
+    cal_yaw_deg: 0.0,
+    cal_pitch_deg: 0.0,
+    cal_scale_x: 1.0,
+    cal_scale_y: 1.0,
+};
 impl Default for Settings {
     fn default() -> Self {
         DEFAULTS
+    }
+}
+impl Settings {
+    pub fn calibration(self) -> Calibration {
+        Calibration {
+            enabled: self.cal_enabled != 0,
+            yaw_offset_deg: self.cal_yaw_deg,
+            pitch_offset_deg: self.cal_pitch_deg,
+            scale_x: self.cal_scale_x,
+            scale_y: self.cal_scale_y,
+        }
+        .normalized()
     }
 }
 
@@ -102,6 +134,9 @@ pub struct Status {
     pub valid: bool,
     /// Last projected gaze centre per physical eye (`0 = left`, `1 = right`) as `[u, v]` in `[0.0, 1.0]`.
     pub eye_uv: [[f32; 2]; 2],
+    /// Last filtered, calibrated head-space (`VIEW`) gaze ray origin and unit direction.
+    pub cal_origin: [f32; 3],
+    pub cal_dir: [f32; 3],
     pub state: TrackingState,
     pub blend: f32,
     pub valid_samples: u64,
@@ -115,6 +150,8 @@ impl Default for Status {
             enabled: false,
             valid: false,
             eye_uv: [[0.5, 0.5]; 2],
+            cal_origin: [0.0, 0.0, 0.0],
+            cal_dir: [0.0, 0.0, -1.0],
             state: TrackingState::Unavailable,
             blend: 0.0,
             valid_samples: 0,
@@ -491,6 +528,8 @@ impl State {
             enabled: false,
             valid: false,
             eye_uv: [[0.5, 0.5]; 2],
+            cal_origin: [0.0, 0.0, 0.0],
+            cal_dir: [0.0, 0.0, -1.0],
             state: TrackingState::Unavailable,
             blend: 0.0,
             valid_samples: 0,
@@ -596,6 +635,19 @@ pub fn normalize(mut s: Settings) -> Settings {
     s.enabled = (s.enabled != 0) as i32;
     s.smoothing = if s.smoothing.is_finite() { cpp_clamp(s.smoothing, 0.0, 0.95) } else { DEFAULTS.smoothing };
     s.deadzone = if s.deadzone.is_finite() { cpp_clamp(s.deadzone, 0.0, 10.0) } else { DEFAULTS.deadzone };
+    let cal = Calibration {
+        enabled: s.cal_enabled != 0,
+        yaw_offset_deg: s.cal_yaw_deg,
+        pitch_offset_deg: s.cal_pitch_deg,
+        scale_x: s.cal_scale_x,
+        scale_y: s.cal_scale_y,
+    }
+    .normalized();
+    s.cal_enabled = i32::from(cal.enabled);
+    s.cal_yaw_deg = cal.yaw_offset_deg;
+    s.cal_pitch_deg = cal.pitch_offset_deg;
+    s.cal_scale_x = cal.scale_x;
+    s.cal_scale_y = cal.scale_y;
     s
 }
 pub fn get_settings() -> Settings {
@@ -607,7 +659,7 @@ pub fn set_settings(s: Settings) {
     let mut g = state();
     if g.settings.enabled != s.enabled {
         log(&std::format!("[eye-gaze] eye-tracked foveation {}\n", if s.enabled != 0 { "on" } else { "off" }));
-        if s.enabled == 0 && !NR_GAZE_WANTED.load(Ordering::Acquire) {
+        if s.enabled == 0 && !NR_GAZE_WANTED.load(Ordering::Acquire) && !CAL_GAZE_WANTED.load(Ordering::Acquire) {
             let idle = openxr_idle_state(&xr_snap);
             g.reset_tracking(idle);
         }
@@ -622,7 +674,7 @@ pub fn set_enabled(enabled: bool) {
     let next = enabled as i32;
     if g.settings.enabled != next {
         log(&std::format!("[eye-gaze] eye-tracked foveation {}\n", if enabled { "on" } else { "off" }));
-        if !enabled && !NR_GAZE_WANTED.load(Ordering::Acquire) {
+        if !enabled && !NR_GAZE_WANTED.load(Ordering::Acquire) && !CAL_GAZE_WANTED.load(Ordering::Acquire) {
             let idle = openxr_idle_state(&xr_snap);
             g.reset_tracking(idle);
         }
@@ -631,6 +683,116 @@ pub fn set_enabled(enabled: bool) {
     g.status.enabled = enabled;
     ENABLED.store(enabled, Ordering::Release);
 }
+
+/// Returns the current eye-gaze calibration parameters.
+pub fn calibration() -> Calibration {
+    state().settings.calibration()
+}
+
+/// Updates the active eye-gaze calibration parameters (clamped) and logs the change.
+pub fn set_calibration(cal: Calibration) {
+    let cal = cal.normalized();
+    let mut g = state();
+    g.settings.cal_enabled = i32::from(cal.enabled);
+    g.settings.cal_yaw_deg = cal.yaw_offset_deg;
+    g.settings.cal_pitch_deg = cal.pitch_offset_deg;
+    g.settings.cal_scale_x = cal.scale_x;
+    g.settings.cal_scale_y = cal.scale_y;
+    drop(g);
+    log(&std::format!(
+        "[eye-gaze] calibration updated: enabled={} yaw={:+.2} deg pitch={:+.2} deg scale=({:.3}, {:.3})\n",
+        i32::from(cal.enabled),
+        cal.yaw_offset_deg,
+        cal.pitch_offset_deg,
+        cal.scale_x,
+        cal.scale_y,
+    ));
+}
+
+/// Resets eye-gaze calibration offsets and scales back to identity.
+pub fn reset_calibration() {
+    set_calibration(Calibration::IDENTITY);
+}
+
+/// Applies the active eye-gaze calibration to a raw head-space (`VIEW`) gaze direction vector.
+pub fn apply_calibration(raw_dir: [f32; 3]) -> [f32; 3] {
+    calibration().apply_dir(raw_dir)
+}
+
+/// Returns the latest raw (uncalibrated) OpenXR eye-gaze snapshot.
+pub fn raw_xr_snapshot() -> XrGazeSnapshot {
+    live_xr_snapshot()
+}
+
+/// Returns the latest OpenXR eye-gaze snapshot with the active calibration applied to `dir`.
+/// Downstream eye-tracked mods should prefer this (or `calibrated_gaze_ray`) so they automatically
+/// benefit from the user's in-game calibration.
+pub fn calibrated_xr_snapshot() -> XrGazeSnapshot {
+    let mut snap = live_xr_snapshot();
+    if snap.sample_valid {
+        snap.dir = apply_calibration(snap.dir);
+    }
+    snap
+}
+
+/// Returns the latest filtered, calibrated head-space (`VIEW`) gaze ray `(origin, unit_dir)` when tracking is valid.
+pub fn calibrated_gaze_ray() -> Option<([f32; 3], [f32; 3])> {
+    let g = state();
+    if g.status.valid && g.status.blend > 0.0 {
+        Some((g.status.cal_origin, g.status.cal_dir))
+    } else {
+        None
+    }
+}
+
+/// Returns the last observed rendered eye frustum tangents for both eyes, if known.
+pub fn current_eye_windows() -> Option<[FrustumTangents; 2]> {
+    let g = state();
+    if g.have_last_windows[0] && g.have_last_windows[1] {
+        Some(g.last_windows)
+    } else {
+        let w0 = rendered_window(0)?;
+        let w1 = rendered_window(1)?;
+        Some([w0, w1])
+    }
+}
+
+/// C-ABI helper for downstream C++/native mods: applies the active eye-gaze calibration to a raw head-space direction.
+///
+/// # Safety
+/// `raw_dir` and `out_dir` must be valid, non-null pointers to `[f32; 3]`.
+#[no_mangle]
+pub unsafe extern "C" fn cvr_eye_gaze_apply_calibration(
+    raw_dir: *const [f32; 3],
+    out_dir: *mut [f32; 3],
+) -> bool {
+    if raw_dir.is_null() || out_dir.is_null() {
+        return false;
+    }
+    // SAFETY: caller-validated pointers.
+    let raw = unsafe { *raw_dir };
+    let cal = apply_calibration(raw);
+    unsafe { *out_dir = cal };
+    true
+}
+
+/// C-ABI helper for downstream C++/native mods: reads the latest calibrated head-space gaze unit direction.
+///
+/// # Safety
+/// `out_dir` must be a valid, non-null pointer to `[f32; 3]`.
+#[no_mangle]
+pub unsafe extern "C" fn cvr_eye_gaze_calibrated_dir(out_dir: *mut [f32; 3]) -> bool {
+    if out_dir.is_null() {
+        return false;
+    }
+    let Some((_, dir)) = calibrated_gaze_ray() else {
+        return false;
+    };
+    // SAFETY: caller-validated pointer.
+    unsafe { *out_dir = dir };
+    true
+}
+
 pub fn get_status() -> Status {
     state().status
 }
@@ -669,6 +831,21 @@ pub unsafe fn parse_setting(line: *const c_char) -> bool {
         } else if scan(line, c"xr_eye_gaze_deadzone = %f", &[ptr(&mut amount)]) == 1 {
             s.deadzone = amount;
             true
+        } else if scan(line, c"xr_eye_gaze_cal_enabled = %d", &[ptr(&mut number)]) == 1 {
+            s.cal_enabled = number;
+            true
+        } else if scan(line, c"xr_eye_gaze_cal_yaw_deg = %f", &[ptr(&mut amount)]) == 1 {
+            s.cal_yaw_deg = amount;
+            true
+        } else if scan(line, c"xr_eye_gaze_cal_pitch_deg = %f", &[ptr(&mut amount)]) == 1 {
+            s.cal_pitch_deg = amount;
+            true
+        } else if scan(line, c"xr_eye_gaze_cal_scale_x = %f", &[ptr(&mut amount)]) == 1 {
+            s.cal_scale_x = amount;
+            true
+        } else if scan(line, c"xr_eye_gaze_cal_scale_y = %f", &[ptr(&mut amount)]) == 1 {
+            s.cal_scale_y = amount;
+            true
         } else {
             false
         }
@@ -690,8 +867,17 @@ pub fn apply_pending() {
 pub fn settings_text(s: Settings) -> std::ffi::CString {
     let s = normalize(s);
     format(
-        c"xr_eye_tracked_foveation=%d\nxr_eye_gaze_smoothing=%.2f\nxr_eye_gaze_deadzone=%.2f\n",
-        &[Arg::I(s.enabled), Arg::F(s.smoothing as f64), Arg::F(s.deadzone as f64)],
+        c"xr_eye_tracked_foveation=%d\nxr_eye_gaze_smoothing=%.2f\nxr_eye_gaze_deadzone=%.2f\nxr_eye_gaze_cal_enabled=%d\nxr_eye_gaze_cal_yaw_deg=%.2f\nxr_eye_gaze_cal_pitch_deg=%.2f\nxr_eye_gaze_cal_scale_x=%.3f\nxr_eye_gaze_cal_scale_y=%.3f\n",
+        &[
+            Arg::I(s.enabled),
+            Arg::F(s.smoothing as f64),
+            Arg::F(s.deadzone as f64),
+            Arg::I(s.cal_enabled),
+            Arg::F(s.cal_yaw_deg as f64),
+            Arg::F(s.cal_pitch_deg as f64),
+            Arg::F(s.cal_scale_x as f64),
+            Arg::F(s.cal_scale_y as f64),
+        ],
     )
 }
 
@@ -722,7 +908,7 @@ fn tick_with_inputs(
     g.status.valid_samples = xr_snap.valid_samples;
 
     let idle = openxr_idle_state(xr_snap);
-    if g.settings.enabled == 0 && !NR_GAZE_WANTED.load(Ordering::Acquire) {
+    if g.settings.enabled == 0 && !NR_GAZE_WANTED.load(Ordering::Acquire) && !CAL_GAZE_WANTED.load(Ordering::Acquire) {
         g.reset_tracking(idle);
         return;
     }
@@ -742,6 +928,7 @@ fn tick_with_inputs(
     }
 
     let settings = g.settings;
+    let cal = settings.calibration();
     if !xr_snap.instance_ready && !xr_snap.test_active {
         g.last_xr_seq = 0;
         LAST_CONSUMED_SEQ.store(0, Ordering::Relaxed);
@@ -770,10 +957,11 @@ fn tick_with_inputs(
                 g.last_xr_seq = g.last_xr_seq.max(xr_snap.sample_seq);
                 LAST_CONSUMED_SEQ.fetch_max(xr_snap.sample_seq, Ordering::Relaxed);
             }
+            let cal_dir = cal.apply_dir(xr_snap.dir);
             g.filter.update_us_with_hw_time(
                 true,
                 xr_snap.origin,
-                xr_snap.dir,
+                cal_dir,
                 now_us,
                 xr_snap.sample_time_ns,
                 xr_dup,
@@ -795,6 +983,9 @@ fn tick_with_inputs(
         }
         return;
     }
+
+    g.status.cal_origin = g.filter.origin();
+    g.status.cal_dir = g.filter.direction();
 
     if !g.have_last_windows[0] || !g.have_last_windows[1] {
         g.status.valid = false;
@@ -939,6 +1130,8 @@ impl NrHoldSmooth {
 
 /// True while Foveated Neural Rendering wants eye-gaze tracking even if `xr_eye_tracked_foveation == 0`.
 static NR_GAZE_WANTED: AtomicBool = AtomicBool::new(false);
+/// True while the eye-tracking calibrator or live gaze preview dot wants eye-gaze tracking.
+static CAL_GAZE_WANTED: AtomicBool = AtomicBool::new(false);
 
 /// Consumes a fresh valid `XrGazeSnapshot` at frame start without advancing dropout/blink decay clocks
 /// (which remain paced once per game Present in `tick()`). Returns `true` if a newer sample was applied.
@@ -949,7 +1142,7 @@ fn refresh_with_inputs(
     windows: [Option<FrustumTangents>; 2],
     ipd_meters: f32,
 ) -> bool {
-    if g.settings.enabled == 0 && !NR_GAZE_WANTED.load(Ordering::Acquire) {
+    if g.settings.enabled == 0 && !NR_GAZE_WANTED.load(Ordering::Acquire) && !CAL_GAZE_WANTED.load(Ordering::Acquire) {
         return false;
     }
     if !xr_snap.sample_valid || now_us.saturating_sub(xr_snap.sample_us) > XR_FRESH_US {
@@ -974,7 +1167,8 @@ fn refresh_with_inputs(
 pub fn latch_frame() {
     let enabled = ENABLED.load(Ordering::Acquire);
     let nr_wanted = NR_GAZE_WANTED.load(Ordering::Acquire);
-    if !enabled && !nr_wanted {
+    let cal_wanted = CAL_GAZE_WANTED.load(Ordering::Acquire);
+    if !enabled && !nr_wanted && !cal_wanted {
         return;
     }
     let last_consumed = LAST_CONSUMED_SEQ.load(Ordering::Relaxed);
@@ -986,7 +1180,7 @@ pub fn latch_frame() {
         (0, 0.064, [None, None], None)
     };
     let mut g = state();
-    if g.settings.enabled == 0 && !NR_GAZE_WANTED.load(Ordering::Acquire) {
+    if g.settings.enabled == 0 && !NR_GAZE_WANTED.load(Ordering::Acquire) && !CAL_GAZE_WANTED.load(Ordering::Acquire) {
         return;
     }
     if let Some(xr_snap) = fresh {
@@ -1011,7 +1205,10 @@ pub fn latch_frame() {
 /// - `side == 0` (`MAIN`) consumes `VRCAM_PENDING_MAIN` without re-latching in 2-view stereo, or latches
 ///   freshly in AER / mono when no `VRCAM` prepared first.
 pub fn latch_frame_for_view(side: i32) {
-    if !ENABLED.load(Ordering::Acquire) && !NR_GAZE_WANTED.load(Ordering::Acquire) {
+    if !ENABLED.load(Ordering::Acquire)
+        && !NR_GAZE_WANTED.load(Ordering::Acquire)
+        && !CAL_GAZE_WANTED.load(Ordering::Acquire)
+    {
         VRCAM_PENDING_MAIN.store(false, Ordering::Relaxed);
         return;
     }
@@ -1054,6 +1251,13 @@ pub fn tick() {
     NR_GAZE_WANTED.store(nr_on && fnr.enabled != 0 && fnr.gaze != 0, Ordering::Release);
     let now_us = now_us();
     let xr_snap = live_xr_snapshot();
+    #[cfg(feature = "rust-build")]
+    {
+        crate::overlay_eye_cal::tick_from_gaze(now_us, &xr_snap);
+        CAL_GAZE_WANTED.store(crate::overlay_eye_cal::wants_gaze(), Ordering::Release);
+    }
+    #[cfg(not(feature = "rust-build"))]
+    CAL_GAZE_WANTED.store(false, Ordering::Release);
     let ipd = live_ipd();
     let windows = [rendered_window(0), rendered_window(1)];
     let mut g = state();
@@ -1206,6 +1410,7 @@ impl Drop for TestGuard {
         LAST_CONSUMED_SEQ.store(0, Ordering::Relaxed);
         VRCAM_PENDING_MAIN.store(false, Ordering::Relaxed);
         NR_GAZE_WANTED.store(false, Ordering::Release);
+        CAL_GAZE_WANTED.store(false, Ordering::Release);
     }
 }
 
@@ -1219,6 +1424,7 @@ pub(crate) fn test_guard() -> TestGuard {
     LAST_CONSUMED_SEQ.store(0, Ordering::Relaxed);
     VRCAM_PENDING_MAIN.store(false, Ordering::Relaxed);
     NR_GAZE_WANTED.store(false, Ordering::Release);
+    CAL_GAZE_WANTED.store(false, Ordering::Release);
     TestGuard(guard)
 }
 
@@ -1258,6 +1464,7 @@ mod tests {
         LAST_CONSUMED_SEQ.store(0, Ordering::Relaxed);
         VRCAM_PENDING_MAIN.store(false, Ordering::Relaxed);
         NR_GAZE_WANTED.store(false, Ordering::Release);
+        CAL_GAZE_WANTED.store(false, Ordering::Release);
     }
 
     #[test]
@@ -1288,13 +1495,13 @@ mod tests {
         let step_dir = [jitter_rad.sin(), 0.0, -jitter_rad.cos()];
 
         let mut raw_filter = GazeFilter::new();
-        let raw_cfg = Settings { enabled: 1, smoothing: 0.0, deadzone: 0.0 };
+        let raw_cfg = Settings { enabled: 1, smoothing: 0.0, deadzone: 0.0, ..DEFAULTS };
         raw_filter.update_us(true, [0.0; 3], [0.0, 0.0, -1.0], 10_000, false, raw_cfg);
         raw_filter.update_us(true, [0.0; 3], step_dir, 20_000, false, raw_cfg);
         assert!((raw_filter.direction()[0] - step_dir[0]).abs() < 1e-4);
 
         let mut heavy_filter = GazeFilter::new();
-        let heavy_cfg = Settings { enabled: 1, smoothing: 0.95, deadzone: 6.0 };
+        let heavy_cfg = Settings { enabled: 1, smoothing: 0.95, deadzone: 6.0, ..DEFAULTS };
         heavy_filter.update_us(true, [0.0; 3], [0.0, 0.0, -1.0], 10_000, false, heavy_cfg);
         heavy_filter.update_us(true, [0.0; 3], step_dir, 20_000, false, heavy_cfg);
         assert!(heavy_filter.direction()[0] < step_dir[0] * 0.15);
@@ -1509,24 +1716,101 @@ mod tests {
         let l1 = CString::new("xr_foveated_eye_tracked = 1").unwrap();
         let l2 = CString::new("xr_eye_gaze_smoothing = 0.35").unwrap();
         let l3 = CString::new("xr_eye_gaze_deadzone = 2.25").unwrap();
+        let l4 = CString::new("xr_eye_gaze_cal_enabled = 1").unwrap();
+        let l5 = CString::new("xr_eye_gaze_cal_yaw_deg = 1.75").unwrap();
+        let l6 = CString::new("xr_eye_gaze_cal_pitch_deg = -6.25").unwrap();
+        let l7 = CString::new("xr_eye_gaze_cal_scale_x = 1.050").unwrap();
+        let l8 = CString::new("xr_eye_gaze_cal_scale_y = 0.920").unwrap();
         seed_pending();
         unsafe {
             assert!(parse_setting(l1.as_ptr()));
             assert!(parse_setting(l2.as_ptr()));
             assert!(parse_setting(l3.as_ptr()));
+            assert!(parse_setting(l4.as_ptr()));
+            assert!(parse_setting(l5.as_ptr()));
+            assert!(parse_setting(l6.as_ptr()));
+            assert!(parse_setting(l7.as_ptr()));
+            assert!(parse_setting(l8.as_ptr()));
         }
         apply_pending();
         let s = get_settings();
-        assert_eq!(s, Settings { enabled: 1, smoothing: 0.35, deadzone: 2.25 });
+        assert_eq!(
+            s,
+            Settings {
+                enabled: 1,
+                smoothing: 0.35,
+                deadzone: 2.25,
+                cal_enabled: 1,
+                cal_yaw_deg: 1.75,
+                cal_pitch_deg: -6.25,
+                cal_scale_x: 1.05,
+                cal_scale_y: 0.92,
+            }
+        );
         let txt = settings_text(s).into_string().unwrap();
         assert!(txt.contains("xr_eye_tracked_foveation=1"));
         assert!(txt.contains("xr_eye_gaze_smoothing=0.35"));
         assert!(txt.contains("xr_eye_gaze_deadzone=2.25"));
+        assert!(txt.contains("xr_eye_gaze_cal_enabled=1"));
+        assert!(txt.contains("xr_eye_gaze_cal_yaw_deg=1.75"));
+        assert!(txt.contains("xr_eye_gaze_cal_pitch_deg=-6.25"));
+        assert!(txt.contains("xr_eye_gaze_cal_scale_x=1.050"));
+        assert!(txt.contains("xr_eye_gaze_cal_scale_y=0.920"));
 
         // Subsequent poll where keys were deleted from INI reverts to DEFAULTS
         seed_pending();
         apply_pending();
         assert_eq!(get_settings(), DEFAULTS);
+        reset_global();
+    }
+
+    #[test]
+    fn calibration_applied_at_shared_tick_boundary() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        reset_global();
+        set_enabled(true);
+
+        // Simulate raw PSVR2 gaze biased +6 deg upward when looking dead center
+        let raw_biased = eye_gaze_cal::angles_deg_to_dir(0.0, 6.0);
+        let snap = XrGazeSnapshot {
+            extension_enabled: true,
+            instance_ready: true,
+            system_supported: true,
+            bound_checked: true,
+            bound_any: true,
+            sample_valid: true,
+            sample_seq: 1,
+            sample_us: 100_000,
+            dir: raw_biased,
+            valid_samples: 1,
+            ..Default::default()
+        };
+
+        // Without calibration, v < 0.5 (shifted upward)
+        {
+            let mut g = state();
+            tick_with_inputs(&mut g, 100_000, &snap, [Some(sym_window()), Some(sym_window())], 0.064);
+            assert!(g.status.valid);
+            assert!(g.status.eye_uv[0][1] < 0.45, "expected upward bias before cal: {:?}", g.status.eye_uv[0]);
+        }
+
+        // Apply -6 deg pitch calibration: centered gaze lands back on v ~= 0.5 and cal_dir ~= [0, 0, -1]
+        set_calibration(Calibration {
+            enabled: true,
+            yaw_offset_deg: 0.0,
+            pitch_offset_deg: -6.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+        });
+        let snap2 = XrGazeSnapshot { sample_seq: 2, sample_us: 120_000, valid_samples: 2, ..snap };
+        {
+            let mut g = state();
+            g.filter.reset();
+            tick_with_inputs(&mut g, 120_000, &snap2, [Some(sym_window()), Some(sym_window())], 0.064);
+            assert!(g.status.valid);
+            assert!((g.status.eye_uv[0][1] - 0.5).abs() < 1e-3, "cal failed to center v: {:?}", g.status.eye_uv[0]);
+            assert!(g.status.cal_dir[1].abs() < 1e-3, "cal_dir still biased: {:?}", g.status.cal_dir);
+        }
         reset_global();
     }
 

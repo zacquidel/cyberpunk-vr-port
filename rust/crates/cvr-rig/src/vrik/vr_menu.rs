@@ -57,6 +57,7 @@ extern "C" {
     static g_wheelBlendRight: AtomicU32;
     fn cvr_cpp_xr_raw_controller_state(out: *mut VrController) -> bool;
     fn cvr_cpp_fbt_calibrating() -> bool;
+    fn cvr_eye_gaze_calibrating() -> bool;
     /// The game's own menu mode (pause, hub, map...): 0 in gameplay.
     fn cvr_cpp_menu_mode() -> i32;
     /// xr_menu_gesture, xr_vr_weapon_wheel.
@@ -428,7 +429,7 @@ pub extern "C" fn cvr_vrmenu_blink_closure() -> f32 {
 #[no_mangle]
 pub extern "C" fn cvr_vrmenu_captures_buttons() -> bool {
     // SAFETY: a C++ service reading a flag.
-    if unsafe { cvr_cpp_fbt_calibrating() } {
+    if unsafe { cvr_cpp_fbt_calibrating() || cvr_eye_gaze_calibrating() } {
         return true;
     }
     // While one of the game's own menus is up (pause, hub, map, a vendor), it gets the face buttons and the triggers,

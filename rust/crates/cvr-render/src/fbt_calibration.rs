@@ -661,6 +661,10 @@ pub extern "C" fn cvr_cpp_fbt_note_trigger(hand: i32, value: f32) {
         TRIGGER[hand as usize].store(value.to_bits(), Relaxed);
     }
 }
+/// Latest controller trigger value (0 left, 1 right) in `0.0..=1.0`, shared with eye-gaze calibration.
+pub(crate) fn trigger_value(hand: usize) -> f32 {
+    if hand < 2 { trigger(hand) } else { 0.0 }
+}
 /// ReadCross: the last frame's cross while step 3 runs.
 pub(crate) extern "C" fn read_cross(out: *mut CrossView) -> bool {
     if STEP.load(Relaxed) != 3 || out.is_null() {

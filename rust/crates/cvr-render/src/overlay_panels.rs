@@ -2085,6 +2085,110 @@ fn draw_live_controls_foveated(
         ui::end_disabled();
         ui::rec_section_end();
     }
+
+    if ui::collapsing_header(c"EYE TRACKING CALIBRATION", DEFAULT_OPEN) {
+        ui::text_disabled(eye_gaze_status_text(gaze_status.state), &[]);
+        let cal_running = crate::overlay_eye_cal::is_active();
+        if cal_running {
+            if ui::button(c"Cancel eye calibration") {
+                crate::overlay_eye_cal::cancel();
+            }
+            ui::tooltip(c"Stops the active 5-point eye-tracking calibration wizard.");
+        } else {
+            let eye_ext_ready = gaze_status.extension_enabled
+                && !matches!(gaze_status.state, crate::eye_gaze::TrackingState::Unavailable);
+            ui::begin_disabled(!eye_ext_ready);
+            if ui::button(c"Calibrate eye tracking (5-point)") {
+                crate::overlay_eye_cal::start();
+            }
+            tooltip_allow_disabled(c"Closes the VR menu and shows 5 targets (Center, Up, Down, Left, Right). Hold your gaze on each target until the ring fills. Pull both triggers or press Esc to cancel. Saved to vrport.ini and shared with foveated rendering and eye-tracked mods.");
+            ui::end_disabled();
+            if !eye_ext_ready {
+                ui::text_disabled(c"Requires an OpenXR runtime with eye-gaze tracking.", &[]);
+            }
+        }
+
+        if let Some(res) = crate::overlay_eye_cal::last_solve() {
+            ui::text_disabled(
+                c"Last fit: %.2f deg RMS (yaw %+.1f deg, pitch %+.1f deg, scale %.2f x %.2f)",
+                &[
+                    Arg::F(res.rms_error_deg as f64),
+                    Arg::F(res.calibration.yaw_offset_deg as f64),
+                    Arg::F(res.calibration.pitch_offset_deg as f64),
+                    Arg::F(res.calibration.scale_x as f64),
+                    Arg::F(res.calibration.scale_y as f64),
+                ],
+            );
+        } else if let Some(err) = crate::overlay_eye_cal::last_error() {
+            if let Ok(msg) = std::ffi::CString::new(err.message()) {
+                ui::text_colored([1.0, 0.45, 0.35, 1.0], c"%s", &[Arg::S(msg.as_ptr())]);
+            }
+        }
+
+        let mut preview_dot = crate::overlay_eye_cal::preview_dot_enabled();
+        if ui::checkbox(c"Show live gaze dot", &mut preview_dot) {
+            crate::overlay_eye_cal::set_preview_dot(preview_dot);
+        }
+        ui::tooltip(c"Draws a subtle stereo dot in both eyes at your live calibrated gaze point so you can visually verify accuracy in-game.");
+
+        let mut cal = crate::eye_gaze::calibration();
+        let mut cal_changed = false;
+        cal_changed |= ui::checkbox(c"Apply eye calibration", &mut cal.enabled);
+        ui::tooltip(c"Applies the calibrated yaw/pitch offsets and gain at the shared OpenXR eye-gaze input boundary (used by Foveated DLSS, VRS, Foveated Lighting, Foveated NR, and downstream eye-tracked mods).");
+
+        ui::begin_disabled(!cal.enabled);
+        let max_off = cvr_camera::eye_gaze_cal::OFFSET_MAX_DEG;
+        let min_sc = cvr_camera::eye_gaze_cal::SCALE_MIN;
+        let max_sc = cvr_camera::eye_gaze_cal::SCALE_MAX;
+        cal_changed |= ui::slider_float(
+            c"Gaze offset X (yaw)",
+            &mut cal.yaw_offset_deg,
+            -max_off,
+            max_off,
+            c"%+.1f deg",
+        );
+        tooltip_allow_disabled(c"Horizontal gaze correction in degrees. Positive shifts gaze right, negative shifts left.");
+        cal_changed |= ui::slider_float(
+            c"Gaze offset Y (pitch)",
+            &mut cal.pitch_offset_deg,
+            -max_off,
+            max_off,
+            c"%+.1f deg",
+        );
+        tooltip_allow_disabled(c"Vertical gaze correction in degrees. Negative shifts gaze down (useful if your headset reads slightly high), positive shifts up.");
+        cal_changed |= ui::slider_float(
+            c"Gaze scale X",
+            &mut cal.scale_x,
+            min_sc,
+            max_sc,
+            c"%.2f",
+        );
+        tooltip_allow_disabled(c"Horizontal angular gain multiplier (1.00 = unscaled).");
+        cal_changed |= ui::slider_float(
+            c"Gaze scale Y",
+            &mut cal.scale_y,
+            min_sc,
+            max_sc,
+            c"%.2f",
+        );
+        tooltip_allow_disabled(c"Vertical angular gain multiplier (1.00 = unscaled).");
+        ui::end_disabled();
+
+        if cal_changed {
+            crate::eye_gaze::set_calibration(cal);
+            changed = true;
+        }
+
+        ui::begin_disabled(!cal.has_custom_values());
+        if ui::button(c"Reset eye calibration") {
+            crate::eye_gaze::reset_calibration();
+            changed = true;
+        }
+        tooltip_allow_disabled(c"Resets eye-gaze yaw/pitch offsets to 0 deg and scales to 1.00, and saves to vrport.ini.");
+        ui::end_disabled();
+        ui::rec_section_end();
+    }
+
     changed |= crate::neural_render::draw_foveated_controls();
     changed
 }

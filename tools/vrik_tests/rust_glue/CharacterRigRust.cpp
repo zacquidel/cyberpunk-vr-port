@@ -362,6 +362,7 @@ void cvr_cpp_pose_id_note(bool sameInput,uint64_t poseId) {
 }
 bool cvr_cpp_ladder_active() { return cvr::ladder::Active(); }
 bool cvr_cpp_fbt_calibrating() { return cvr::fbt::game::Calibrating(); }
+bool cvr_eye_gaze_calibrating() { return false; }
 bool cvr_cpp_fbt_solve_arm(uint8_t* boneBuf,int side,const float* target,const float* rot) {
     return cvr::fbt::game::SolveArm(boneBuf,side,target,rot);
 }

@@ -2025,7 +2025,8 @@ fn tick(m: &mut Menu, dt: f64) {
 fn fbt(m: &mut Menu) {
     // VRFbtCalibrating's own answer, without the script call.
     let on = cvr_render::fbt_calibration::cvr_cpp_fbt_calibrating();
-    if on && m.open {
+    let eye_cal = cvr_render::overlay_eye_cal::is_active();
+    if (on || eye_cal) && m.open {
         close(m);
     }
     if on && !m.fbt_calibrating {

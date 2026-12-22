@@ -388,6 +388,9 @@ pub mod overlay_exports;
 // The FBT calibration helpers (src/Fbt/Game/Helpers.cpp, DrawFbtCalibrationHelpers).
 #[cfg(feature = "rust-build")]
 pub mod overlay_fbt_helpers;
+// In-game stereo VR eye-tracking calibration wizard and live calibrated gaze preview dot.
+#[cfg(feature = "rust-build")]
+pub mod overlay_eye_cal;
 // The FBT calibration in the game (src/Fbt/Game/Calibration.cpp): the steps, the cross, the texts and the file.
 #[cfg(feature = "rust-build")]
 pub mod fbt_calibration;
