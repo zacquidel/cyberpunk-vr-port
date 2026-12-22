@@ -33,6 +33,12 @@ fn sync_atomics(s: &ScannerLockState) {
     LOCKED_ENTITY_ATOMIC.store(s.locked_entity_id(), Ordering::Release);
     HAS_LIVE_RAY_ATOMIC.store(s.has_live_ray(), Ordering::Release);
     cvr_input::scanner_gaze::publish_locked(locked);
+    let tracked_dist = s.locked_target_distance();
+    if tracked_dist > 0.25 {
+        cvr_input::scanner_gaze::publish_target_distance(tracked_dist);
+    } else if !locked && !s.has_live_ray() {
+        cvr_input::scanner_gaze::publish_target_distance(0.0);
+    }
 }
 
 fn with_state<T>(f: impl FnOnce(&mut ScannerLockState) -> T) -> T {
@@ -111,6 +117,7 @@ pub fn unlock_if_opposite() {
 /// Clears scanner target lock when the scanner closes or a menu/popup/braindance interrupts it.
 pub fn on_scanner_inactive() {
     if !LOCKED_ATOMIC.load(Ordering::Acquire) && !HAS_LIVE_RAY_ATOMIC.load(Ordering::Acquire) {
+        cvr_input::scanner_gaze::publish_target_distance(0.0);
         return;
     }
     with_state(|s| s.on_scanner_inactive());
@@ -127,4 +134,22 @@ pub fn update_locked_entity_position(entity_id: u64, pos: Option<[f32; 3]>, dt: 
         return false;
     }
     with_state(|s| s.update_entity_world_pos(entity_id, pos, dt))
+}
+
+/// Publishes the game's live `UI_Scanner.Distance` readout (metres) as the target-depth source while scanning
+/// (used immediately at lock time and for non-entity scans; once locked onto a tracked entity, exact world
+/// entity distance from `resolve_targeting_dir` takes precedence).
+pub fn note_scanner_distance(dist_m: f32) {
+    let locked = LOCKED_ATOMIC.load(Ordering::Acquire);
+    if locked {
+        let g = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        if g.locked_target_distance() > 0.25 {
+            return;
+        }
+        if dist_m.is_finite() && dist_m > 0.25 {
+            cvr_input::scanner_gaze::publish_target_distance(dist_m);
+        }
+    } else {
+        cvr_input::scanner_gaze::publish_target_distance(dist_m);
+    }
 }

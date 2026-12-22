@@ -147,6 +147,8 @@ pub struct Frame {
     /// True while the eye-tracked Kiroshi scanner holds a locked target: anchors `SURVEILLANCE` in 3D tracking
     /// space (with stereo depth enabled) so the player can freely look/turn away to read scan info.
     pub scanner_locked: bool,
+    /// Target distance in tracking metres for the locked `SURVEILLANCE` panel (`0.0` = unknown, fall back to `s.distance`).
+    pub scanner_depth: f32,
 }
 /// The channel's canvas: its size, and whether the interaction window shows loot (its own cone).
 #[derive(Clone, Copy, Debug)]
@@ -229,6 +231,45 @@ const CHANNEL: Channel = Channel {
     mode: -1,
     origin: 0,
 };
+/// Frozen 3D tracking-space anchor for `SURVEILLANCE` while `Frame::scanner_locked` is held.
+/// Placing the panel at the target's actual tracking depth (`distance`) along the locked frustum
+/// keeps the angular size identical (`2 * distance * tan(panel_fov / 2)`) while seating the red
+/// reticle at the target's real stereo depth to eliminate parallax.
+#[derive(Clone, Copy, Debug)]
+struct ScannerAnchor {
+    origin: u64,
+    head_pos: Vec3,
+    orientation: Quat,
+    gaze_y: f32,
+    panel_fov: f32,
+    has_target_depth: bool,
+    panel: Panel,
+}
+
+impl ScannerAnchor {
+    fn build(
+        origin: u64,
+        head_pos: Vec3,
+        orientation: Quat,
+        gaze_y: f32,
+        panel_fov: f32,
+        distance: f32,
+        aspect: f32,
+        has_target_depth: bool,
+    ) -> Self {
+        let o = rotate_vector(orientation, Vec3 { x: 0.0, y: distance * gaze_y, z: -distance });
+        let height = 2.0 * distance * tan(panel_fov * 0.5);
+        let panel = Panel {
+            orientation,
+            position: Vec3 { x: head_pos.x + o.x, y: head_pos.y + o.y, z: head_pos.z + o.z },
+            width: height * aspect,
+            height,
+            infinity: false,
+        };
+        Self { origin, head_pos, orientation, gaze_y, panel_fov, has_target_depth, panel }
+    }
+}
+
 /// The panels' follow state between frames.
 #[derive(Clone, Copy, Debug)]
 pub struct Placer {
@@ -236,9 +277,7 @@ pub struct Placer {
     anchor_distance: f32,
     clearance_distance: [f32; 2],
     hand_out_scale: [f32; 2],
-    /// Frozen 3D tracking-space panel for `SURVEILLANCE` while `Frame::scanner_locked` is held,
-    /// paired with the tracking `origin` serial under which it was latched.
-    scanner_anchor: Option<(u64, Panel)>,
+    scanner_anchor: Option<ScannerAnchor>,
 }
 impl Default for Placer {
     fn default() -> Self {
@@ -288,11 +327,25 @@ impl Placer {
         if channel == SURVEILLANCE {
             if !f.scanner_locked {
                 self.scanner_anchor = None;
-            } else if let Some((orig, mut anchored)) = self.scanner_anchor {
-                if orig == f.origin {
-                    anchored.width = anchored.height * aspect;
-                    self.scanner_anchor = Some((orig, anchored));
-                    return Some(anchored);
+            } else if let Some(mut anc) = self.scanner_anchor {
+                if anc.origin == f.origin {
+                    if !anc.has_target_depth && f.scanner_depth.is_finite() && f.scanner_depth > 0.25 {
+                        let target_d = clamp(f.scanner_depth, 0.65, 60.0);
+                        anc = ScannerAnchor::build(
+                            anc.origin,
+                            anc.head_pos,
+                            anc.orientation,
+                            anc.gaze_y,
+                            anc.panel_fov,
+                            target_d,
+                            aspect,
+                            true,
+                        );
+                    } else {
+                        anc.panel.width = anc.panel.height * aspect;
+                    }
+                    self.scanner_anchor = Some(anc);
+                    return Some(anc.panel);
                 }
                 self.scanner_anchor = None;
             }
@@ -377,6 +430,13 @@ impl Placer {
             distance = self.clearance_distance[slot];
         }
         let h = f.position;
+        if channel == SURVEILLANCE && f.scanner_locked {
+            let has_depth = f.scanner_depth.is_finite() && f.scanner_depth > 0.25;
+            let target_d = if has_depth { clamp(f.scanner_depth, 0.65, 60.0) } else { distance };
+            let anc = ScannerAnchor::build(f.origin, h, f.orientation, f.gaze_y, panel_fov, target_d, aspect, has_depth);
+            self.scanner_anchor = Some(anc);
+            return Some(anc.panel);
+        }
         let (orientation, position) = if head_locked {
             // A zero cone follows the complete head immediately. Unify both SURVEILLANCE (scanner) and
             // INTERACTION (looting / world prompts) on the angular-midpoint vertical gaze centre.
@@ -398,21 +458,14 @@ impl Placer {
         }
         let grow = if configured > 0.0 { clearance::grow_factor(configured, distance, s.clearance_grow) } else { 1.0 };
         let height = 2.0 * distance * tan(panel_fov * 0.5) * grow * hand_out;
-        let anchored_scanner = channel == SURVEILLANCE && f.scanner_locked;
-        let panel = Panel {
+        Some(Panel {
             orientation,
             position,
             width: height * aspect,
             height,
-            // While unlocked, the scanner stays at infinity so its reticle/details register identically per eye.
-            // On target lock, anchor it in real 3D stereo space (`infinity: false`) so the player can turn/look away
-            // freely to read the details card right where the locked target stood.
-            infinity: if anchored_scanner { false } else { !(s.stereo_depth && channel != SURVEILLANCE) },
-        };
-        if anchored_scanner {
-            self.scanner_anchor = Some((f.origin, panel));
-        }
-        Some(panel)
+            // The scanner stays at its depth with stereo depth off: its reticle and details are drawn for both eyes.
+            infinity: !(s.stereo_depth && channel != SURVEILLANCE),
+        })
     }
 }
 
@@ -452,6 +505,7 @@ mod tests {
             clearance: 0.0,
             hands: [None; 2],
             scanner_locked: false,
+            scanner_depth: 0.0,
         }
     }
     const CANVAS: Canvas = Canvas { width: 1864, height: 2016, loot_visible: false };
@@ -526,20 +580,30 @@ mod tests {
         // Unlocked: head-locked with infinity = true
         let unlocked = p.place(SURVEILLANCE, &s, &frame(0.2, 1_000_000_000), &CANVAS).unwrap();
         assert!(unlocked.infinity);
-        // Lock at yaw = 0.2: anchored at exact 3D pose with infinity = false
-        let lock_frame = Frame { scanner_locked: true, ..frame(0.2, 1_011_000_000) };
+        // Lock at yaw = 0.2 with known target depth 12 m: anchored at 12 m along locked frustum, scaled proportionally
+        let lock_frame = Frame { scanner_locked: true, scanner_depth: 12.0, ..frame(0.2, 1_011_000_000) };
         let locked = p.place(SURVEILLANCE, &s, &lock_frame, &CANVAS).unwrap();
         assert!(!locked.infinity);
         assert_eq!(locked.orientation, lock_frame.orientation);
-        assert_eq!(locked.position, unlocked.position);
-        // Turn and move head away while locked: panel remains anchored at locked 3D pose
+        assert!(near(locked.height / unlocked.height, 12.0 / 1.5));
+        assert!(near(locked.position.x, -12.0 * sin(0.2)) && near(locked.position.z, -12.0 * cos(0.2)));
+        // Turn and move head away while locked: panel remains anchored at locked 12 m 3D pose
         let turned_away = Frame {
             scanner_locked: true,
+            scanner_depth: 12.0,
             position: Vec3 { x: 0.3, y: 1.65, z: 0.2 },
             ..frame(1.1, 1_022_000_000)
         };
         let still_anchored = p.place(SURVEILLANCE, &s, &turned_away, &CANVAS).unwrap();
         assert_eq!(still_anchored, locked);
+        // Late depth upgrade: lock first with unknown depth (0.0), turn away, then receive 9 m -> upgrades along locked frustum
+        p.clear_scanner_anchor();
+        let lock_no_depth = Frame { scanner_locked: true, scanner_depth: 0.0, ..frame(0.0, 1_025_000_000) };
+        let initial = p.place(SURVEILLANCE, &s, &lock_no_depth, &CANVAS).unwrap();
+        assert!(near(initial.position.z, -1.5));
+        let upgraded = p.place(SURVEILLANCE, &s, &Frame { scanner_locked: true, scanner_depth: 9.0, ..frame(1.1, 1_028_000_000) }, &CANVAS).unwrap();
+        assert_eq!(upgraded.orientation, lock_no_depth.orientation);
+        assert!(near(upgraded.position.z, -9.0) && near(upgraded.height / initial.height, 9.0 / 1.5));
         // Recenter (origin changes): re-anchors to new origin cleanly
         let recentered = Frame { origin: 2, ..turned_away };
         let after_recenter = p.place(SURVEILLANCE, &s, &recentered, &CANVAS).unwrap();

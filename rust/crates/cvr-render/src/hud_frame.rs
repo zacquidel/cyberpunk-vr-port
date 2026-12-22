@@ -193,6 +193,7 @@ fn plan(head: &xr::Posef, finished: bool) -> Plan {
             unsafe { cvr_xr::tracking::cvr_xr_get_hand_pose(h as i32, &mut hand) }.then_some(hand.pos)
         }),
         scanner_locked: cvr_input::scanner_gaze::is_published_locked(),
+        scanner_depth: to_tracking_depth(cvr_input::scanner_gaze::published_target_distance()),
     };
     let s = settings();
     let mut state = lock(&STATE);

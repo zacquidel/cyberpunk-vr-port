@@ -6,11 +6,14 @@
 //! so both crates use one canonical definition and all domain logic runs in unit tests.
 
 use core::ffi::CStr;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Process-wide lock-free mirror of whether the eye-tracked Kiroshi scanner currently holds a locked target.
 /// Written by `cvr-rig::vrik::scanner_gaze` and read by `cvr-render::hud_frame` to anchor `SURVEILLANCE` in 3D space.
 static PUBLISHED_LOCKED: AtomicBool = AtomicBool::new(false);
+/// Process-wide lock-free mirror of the scanner target's distance in game metres (`f32::to_bits`, `0.0` = unknown),
+/// fed by tracked entity distance when locked or `UI_Scanner.Distance` from REDengine's scanner blackboard.
+static PUBLISHED_TARGET_DIST_BITS: AtomicU32 = AtomicU32::new(0);
 
 /// Publishes the current scanner lock state for lock-free cross-crate consumers (`hud_frame`).
 #[inline]
@@ -22,6 +25,20 @@ pub fn publish_locked(locked: bool) {
 #[inline]
 pub fn is_published_locked() -> bool {
     PUBLISHED_LOCKED.load(Ordering::Acquire)
+}
+
+/// Publishes the active/locked scanner target distance in game metres (`0.0` clears/unknown).
+#[inline]
+pub fn publish_target_distance(dist_m: f32) {
+    let clean = if dist_m.is_finite() && dist_m > 0.25 && dist_m < 250.0 { dist_m } else { 0.0 };
+    PUBLISHED_TARGET_DIST_BITS.store(clean.to_bits(), Ordering::Release);
+}
+
+/// Lock-free read of the scanner target distance in game metres (`0.0` if unavailable).
+#[inline]
+pub fn published_target_distance() -> f32 {
+    let d = f32::from_bits(PUBLISHED_TARGET_DIST_BITS.load(Ordering::Acquire));
+    if d.is_finite() && d > 0.25 && d < 250.0 { d } else { 0.0 }
 }
 
 /// Configurable button choices for `xr_eye_scanner_lock_button`.
@@ -339,6 +356,7 @@ pub struct ScannerLockState {
     locked_cam_pos: [f32; 3],
     entity_aim_offset: Option<[f32; 3]>,
     tracked_world_point: Option<[f32; 3]>,
+    last_locked_dist_m: f32,
     entity_missing_secs: f64,
     last_live_cam_pos: [f32; 3],
     last_live_world_dir: [f32; 3],
@@ -362,6 +380,7 @@ impl ScannerLockState {
             locked_cam_pos: [0.0; 3],
             entity_aim_offset: None,
             tracked_world_point: None,
+            last_locked_dist_m: 0.0,
             entity_missing_secs: 0.0,
             last_live_cam_pos: [0.0; 3],
             last_live_world_dir: [0.0, 1.0, 0.0],
@@ -383,6 +402,15 @@ impl ScannerLockState {
         if self.locked { self.locked_entity_id } else { 0 }
     }
 
+    /// Distance in game metres from the camera to the currently tracked locked entity point (`0.0` if unavailable).
+    pub fn locked_target_distance(&self) -> f32 {
+        if self.locked && self.last_locked_dist_m.is_finite() && self.last_locked_dist_m > 0.25 {
+            self.last_locked_dist_m
+        } else {
+            0.0
+        }
+    }
+
     pub fn lock_transitions(&self) -> u64 {
         self.lock_transitions
     }
@@ -395,6 +423,7 @@ impl ScannerLockState {
             self.locked_entity_id = entity_id;
             self.entity_aim_offset = None;
             self.tracked_world_point = None;
+            self.last_locked_dist_m = 0.0;
             self.entity_missing_secs = 0.0;
         }
     }
@@ -415,6 +444,7 @@ impl ScannerLockState {
         self.locked_cam_pos = self.last_live_cam_pos;
         self.entity_aim_offset = None;
         self.tracked_world_point = None;
+        self.last_locked_dist_m = 0.0;
         self.entity_missing_secs = 0.0;
         self.lock_transitions = self.lock_transitions.wrapping_add(1);
         Some(true)
@@ -429,6 +459,7 @@ impl ScannerLockState {
         self.locked_entity_id = 0;
         self.entity_aim_offset = None;
         self.tracked_world_point = None;
+        self.last_locked_dist_m = 0.0;
         self.entity_missing_secs = 0.0;
     }
 
@@ -537,17 +568,23 @@ impl ScannerLockState {
         let (_, cam_fwd, _) = camera_basis_from_quat(cam_quat)?;
 
         if self.locked {
+            let mut dist_m = 0.0f32;
             let locked_dir = self
                 .tracked_world_point
                 .and_then(|pt| {
                     let diff = [pt[0] - cam_pos[0], pt[1] - cam_pos[1], pt[2] - cam_pos[2]];
-                    if dot3(diff, diff) > 0.0025 {
+                    let d2 = dot3(diff, diff);
+                    if d2 > 0.0025 {
+                        dist_m = sqrt_f32(d2);
                         normalize3(diff)
                     } else {
                         None
                     }
                 })
                 .unwrap_or(self.locked_world_dir);
+            if dist_m > 0.25 {
+                self.last_locked_dist_m = dist_m;
+            }
 
             if dot3(cam_fwd, locked_dir) < OPPOSITE_DOT_LIMIT {
                 self.unlock();
@@ -815,5 +852,27 @@ mod tests {
         assert!(is_published_locked());
         publish_locked(false);
         assert!(!is_published_locked());
+    }
+
+    #[test]
+    fn target_distance_tracks_locked_entity_and_publishes_cleanly() {
+        publish_target_distance(0.0);
+        assert_eq!(published_target_distance(), 0.0);
+        publish_target_distance(14.5);
+        approx(published_target_distance(), 14.5, 1e-4);
+        publish_target_distance(f32::NAN);
+        assert_eq!(published_target_distance(), 0.0);
+
+        let mut st = ScannerLockState::new();
+        let cam = [0.0, 0.0, 1.7];
+        let _ = st.resolve_world_dir(cam, ID_Q, Some([0.0, 0.0, -1.0])).unwrap();
+        st.note_scanned_entity(0xBEEF);
+        assert_eq!(st.toggle_lock(), Some(true));
+        assert_eq!(st.locked_target_distance(), 0.0);
+        assert!(st.update_entity_world_pos(0xBEEF, Some([0.0, 12.0, 0.7]), 0.016));
+        let _ = st.resolve_world_dir(cam, ID_Q, Some([0.0, 0.0, -1.0])).unwrap();
+        approx(st.locked_target_distance(), 12.0, 0.05);
+        st.unlock();
+        assert_eq!(st.locked_target_distance(), 0.0);
     }
 }

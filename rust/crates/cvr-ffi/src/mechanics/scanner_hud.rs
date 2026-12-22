@@ -702,8 +702,20 @@ pub(super) const HOOKS: [(&str, &str, crate::script_hooks::Kind, crate::script_h
 };
 
 /// Every frame: the pending re-applies, locked-target world tracking, lock badge visibility,
-/// live eye-gaze reticle positioning, and the self-test.
+/// live eye-gaze reticle positioning, live scanner target distance, and the self-test.
 pub(super) fn tick(dt: f64) {
+    let scanner_active = cvr_rig::vrik::xinput::cvr_input_scanner_vision() == 1;
+    if scanner_active {
+        let player = super::belt::player();
+        let dist = if !player.is_null() {
+            super::boards::scanner_distance_cached(&player).ok().flatten().unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        cvr_rig::vrik::scanner_gaze::note_scanner_distance(dist);
+    } else {
+        cvr_rig::vrik::scanner_gaze::note_scanner_distance(0.0);
+    }
     let locked_id = cvr_rig::vrik::scanner_gaze::locked_entity_id();
     if locked_id != 0 {
         let pos = entity_world_pos(locked_id);
