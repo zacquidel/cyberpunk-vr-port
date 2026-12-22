@@ -56,6 +56,10 @@ struct Scan {
     /// Subtle `[ TARGET LOCKED ]` HUD badge on the scanner frame while eye-gaze lock is held.
     lock_badge: Option<WeakHandle>,
     last_locked: bool,
+    /// Cached `scanner_overlay/crosshair` container moved to follow live eye gaze while unlocked.
+    crosshair: Option<WeakHandle>,
+    last_reticle_xy: [f64; 2],
+    locked_reticle_xy: Option<[f64; 2]>,
 }
 // SAFETY: the handles are made, used and dropped on the game's main thread (the script hooks, the mechanics' tick).
 unsafe impl Send for Scan {}
@@ -151,6 +155,11 @@ fn schedule_reapply() {
 
 // ---------------------------------------------------------------- the pieces register themselves
 fn frame_root(call: &mut Call) {
+    with(|s| {
+        s.crosshair = None;
+        s.last_reticle_xy = [0.0, 0.0];
+        s.locked_reticle_xy = None;
+    });
     register_own_root(0, &call.this());
 }
 fn details_init(call: &mut Call) {
@@ -589,6 +598,90 @@ fn sync_lock_badge(locked: bool) {
     with(|s| s.last_locked = locked);
 }
 
+/// Walks `widget`'s strict ancestor chain up to its `inkVirtualWindow` and multiplies `GetScale()`
+/// so `SetTranslation` compensates for `scanner_overlay`'s authored `0.75` scale and any layout slot scale.
+fn ancestor_scale(widget: &Handle) -> [f32; 2] {
+    let mut sx = 1.0f32;
+    let mut sy = 1.0f32;
+    let mut cur = rt::obj(widget, "GetParentWidget", &[]);
+    for _ in 0..8 {
+        if cur.is_null() {
+            break;
+        }
+        if let Ok(sc) = super::belt::m::<[f32; 2]>(&cur, "GetScale", &[]) {
+            if sc[0].is_finite() && sc[0].abs() > 0.01 {
+                sx *= sc[0];
+            }
+            if sc[1].is_finite() && sc[1].abs() > 0.01 {
+                sy *= sc[1];
+            }
+        }
+        cur = rt::obj(&cur, "GetParentWidget", &[]);
+    }
+    [sx, sy]
+}
+
+/// Moves `scanner_overlay/crosshair` (the red targeting reticle) to follow live eye gaze while unlocked,
+/// holds it pinned on the locked target while `SURVEILLANCE` is anchored in 3D space, and resets cleanly
+/// to `(0, 0)` whenever the scanner closes, eye gaze is unavailable, or the layout editor is open.
+fn sync_gaze_reticle(locked: bool) {
+    let ch = with(|s| lock(&s.crosshair));
+    let ch = if !ch.is_null() {
+        ch
+    } else {
+        let r = root(0);
+        if r.is_null() {
+            return;
+        }
+        let found = find_by_name(&r, name_hash("crosshair"), 0);
+        if found.is_null() {
+            return;
+        }
+        with(|s| s.crosshair = Some(WeakHandle::from_handle(&found)));
+        found
+    };
+
+    let editing = with(|s| s.editing);
+    let scanner_active = cvr_rig::vrik::xinput::cvr_input_scanner_vision() == 1;
+    let desired = if editing || !scanner_active {
+        with(|s| s.locked_reticle_xy = None);
+        [0.0, 0.0]
+    } else if locked {
+        with(|s| *s.locked_reticle_xy.get_or_insert(s.last_reticle_xy))
+    } else {
+        with(|s| s.locked_reticle_xy = None);
+        if let (Some(gaze), Some(half_h)) = (
+            cvr_rig::vrik::scanner_gaze::live_head_gaze(),
+            crate::hud_natives::scanner_design_half_height(),
+        ) {
+            let gaze_y = cvr_xr::gaze::read().0;
+            let panel_fov = cvr_settings::lc!(xrHudFov);
+            let scale = ancestor_scale(&ch);
+            // `crosshair` (773x462) sits centered in `scanner_overlay` (3840x2160); clamping to ±1500/±840
+            // keeps the full reticle inside the scanner texture without clipping.
+            cvr_input::scanner_gaze::gaze_to_reticle_translation(
+                gaze,
+                gaze_y,
+                panel_fov,
+                half_h,
+                scale,
+                [1500.0, 840.0],
+            )
+            .map_or([0.0, 0.0], |[tx, ty]| [f64::from(tx), f64::from(ty)])
+        } else {
+            [0.0, 0.0]
+        }
+    };
+
+    let prev = with(|s| s.last_reticle_xy);
+    let returning_home = desired == [0.0, 0.0] && prev != [0.0, 0.0];
+    if returning_home || (desired[0] - prev[0]).abs() > 0.25 || (desired[1] - prev[1]).abs() > 0.25 {
+        ink::v2(&ch, "SetTranslation", desired[0], desired[1]);
+        crate::hud_natives::invalidate_widget(&ch);
+        with(|s| s.last_reticle_xy = desired);
+    }
+}
+
 /// The hooks, in reds_hooks' table.
 pub(super) const HOOKS: [(&str, &str, crate::script_hooks::Kind, crate::script_hooks::HookFn); 12] = {
     use crate::script_hooks::Kind::{After, Override};
@@ -608,14 +701,17 @@ pub(super) const HOOKS: [(&str, &str, crate::script_hooks::Kind, crate::script_h
     ]
 };
 
-/// Every frame: the pending re-applies, locked-target world tracking, lock badge visibility, and the self-test.
+/// Every frame: the pending re-applies, locked-target world tracking, lock badge visibility,
+/// live eye-gaze reticle positioning, and the self-test.
 pub(super) fn tick(dt: f64) {
     let locked_id = cvr_rig::vrik::scanner_gaze::locked_entity_id();
     if locked_id != 0 {
         let pos = entity_world_pos(locked_id);
         cvr_rig::vrik::scanner_gaze::update_locked_entity_position(locked_id, pos, dt);
     }
-    sync_lock_badge(cvr_rig::vrik::scanner_gaze::is_locked());
+    let locked = cvr_rig::vrik::scanner_gaze::is_locked();
+    sync_lock_badge(locked);
+    sync_gaze_reticle(locked);
 
     let due = with(|s| {
         if s.reapply.is_empty() {

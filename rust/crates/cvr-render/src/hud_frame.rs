@@ -192,6 +192,7 @@ fn plan(head: &xr::Posef, finished: bool) -> Plan {
             // SAFETY: a local pose.
             unsafe { cvr_xr::tracking::cvr_xr_get_hand_pose(h as i32, &mut hand) }.then_some(hand.pos)
         }),
+        scanner_locked: cvr_input::scanner_gaze::is_published_locked(),
     };
     let s = settings();
     let mut state = lock(&STATE);
@@ -206,6 +207,9 @@ fn plan(head: &xr::Posef, finished: bool) -> Plan {
             continue;
         }
         let Some(canvas) = hud_panel::latest(channel, finished) else {
+            if channel == place::SURVEILLANCE {
+                placer.clear_scanner_anchor();
+            }
             hud_panel::cvr_hud_panel_set_consumer_ready(false, channel);
             continue;
         };
@@ -220,6 +224,9 @@ fn plan(head: &xr::Posef, finished: bool) -> Plan {
         }
         let (width, height) = if channel == place::MAIN { *main_size } else { canvas_size(&canvas) };
         if canvas.empty && channel != place::MAIN {
+            if channel == place::SURVEILLANCE {
+                placer.clear_scanner_anchor();
+            }
             continue;
         }
         let panel = placer.place(channel, &s, &frame, &place::Canvas { width, height, loot_visible: canvas.loot_visible });

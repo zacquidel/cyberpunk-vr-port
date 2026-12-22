@@ -6,6 +6,23 @@
 //! so both crates use one canonical definition and all domain logic runs in unit tests.
 
 use core::ffi::CStr;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// Process-wide lock-free mirror of whether the eye-tracked Kiroshi scanner currently holds a locked target.
+/// Written by `cvr-rig::vrik::scanner_gaze` and read by `cvr-render::hud_frame` to anchor `SURVEILLANCE` in 3D space.
+static PUBLISHED_LOCKED: AtomicBool = AtomicBool::new(false);
+
+/// Publishes the current scanner lock state for lock-free cross-crate consumers (`hud_frame`).
+#[inline]
+pub fn publish_locked(locked: bool) {
+    PUBLISHED_LOCKED.store(locked, Ordering::Release);
+}
+
+/// Lock-free check of whether the scanner target is currently locked.
+#[inline]
+pub fn is_published_locked() -> bool {
+    PUBLISHED_LOCKED.load(Ordering::Acquire)
+}
 
 /// Configurable button choices for `xr_eye_scanner_lock_button`.
 pub const LOCK_BTN_A: i32 = 0;
@@ -25,9 +42,9 @@ pub const LT_TAP_MAX_MS: u64 = 280;
 pub const ANALOG_PRESS: f32 = 0.65;
 pub const ANALOG_RELEASE: f32 = 0.35;
 
-/// Maximum entity-relative aim offset (metres) stored when locking onto a scanned entity, preventing
-/// degenerate offsets if an entity's world origin sits far from its visual mesh.
-const MAX_ENTITY_AIM_OFFSET_M: f32 = 2.5;
+/// Maximum entity-relative aim offset (metres) stored when locking onto a scanned entity, accommodating
+/// large vehicles (vans, trucks, SUVs) while rejecting degenerate offsets far from the visual mesh.
+const MAX_ENTITY_AIM_OFFSET_M: f32 = 4.0;
 /// Min/max distance along the lock ray used to anchor an entity's aim offset.
 const MIN_LOCK_RAY_DIST_M: f32 = 0.5;
 const MAX_LOCK_RAY_DIST_M: f32 = 120.0;
@@ -51,6 +68,17 @@ fn sqrt_f32(x: f32) -> f32 {
     y
 }
 
+/// Pure `no_std` `tan(fov_deg / 2)` for `fov_deg` clamped to `[30, 120]` degrees (full `f32` accuracy).
+#[inline]
+fn tan_half_fov_deg(fov_deg: f32) -> f32 {
+    let clamped = if fov_deg.is_finite() { fov_deg.clamp(30.0, 120.0) } else { 65.4 };
+    let x = clamped * (0.5 * core::f32::consts::PI / 180.0);
+    let x2 = x * x;
+    let sin_x = x * (1.0 + x2 * (-1.0 / 6.0 + x2 * (1.0 / 120.0 + x2 * (-1.0 / 5040.0 + x2 * (1.0 / 362_880.0)))));
+    let cos_x = 1.0 + x2 * (-0.5 + x2 * (1.0 / 24.0 + x2 * (-1.0 / 720.0 + x2 * (1.0 / 40_320.0 - x2 * (1.0 / 3_628_800.0)))));
+    sin_x / cos_x
+}
+
 #[inline]
 fn normalize3(v: [f32; 3]) -> Option<[f32; 3]> {
     if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
@@ -67,6 +95,47 @@ fn normalize3(v: [f32; 3]) -> Option<[f32; 3]> {
 #[inline]
 fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Projects an OpenXR `VIEW`-space eye-gaze ray (`+X` right, `+Y` up, `-Z` forward) onto the
+/// `SURVEILLANCE` scanner HUD panel and returns the local `SetTranslation(tx, ty)` offset for
+/// `scanner_overlay/crosshair` in widget design units, clamped cleanly inside `max_local_offset`.
+///
+/// The `SURVEILLANCE` panel stands at distance `d` with centre `(0, d * gaze_y, -d)` and physical
+/// height `2 * d * tan(panel_fov_deg / 2)` mapping onto `2 * half_h_design` canvas design units,
+/// so `d` cancels identically on both axes. Dividing by `ancestor_scale` compensates for
+/// `scanner_overlay`'s `0.75` scale and any scanner layout slot scale on `root(0)`.
+pub fn gaze_to_reticle_translation(
+    head_gaze: [f32; 3],
+    gaze_y: f32,
+    panel_fov_deg: f32,
+    half_h_design: f32,
+    ancestor_scale: [f32; 2],
+    max_local_offset: [f32; 2],
+) -> Option<[f32; 2]> {
+    let g = normalize3(head_gaze)?;
+    if g[2] >= -0.15
+        || !gaze_y.is_finite()
+        || !half_h_design.is_finite()
+        || half_h_design <= 1.0
+        || !ancestor_scale[0].is_finite()
+        || !ancestor_scale[1].is_finite()
+        || ancestor_scale[0].abs() < 0.05
+        || ancestor_scale[1].abs() < 0.05
+    {
+        return None;
+    }
+    let tan_half = tan_half_fov_deg(panel_fov_deg);
+    if !tan_half.is_finite() || tan_half <= 1e-4 {
+        return None;
+    }
+    let fwd = -g[2];
+    let dx_design = ((g[0] / fwd) / tan_half) * half_h_design;
+    // Ink UI +Y points downward, whereas OpenXR VIEW +Y points upward.
+    let dy_design = -(((g[1] / fwd) - gaze_y) / tan_half) * half_h_design;
+    let tx = (dx_design / ancestor_scale[0]).clamp(-max_local_offset[0].abs(), max_local_offset[0].abs());
+    let ty = (dy_design / ancestor_scale[1]).clamp(-max_local_offset[1].abs(), max_local_offset[1].abs());
+    if tx.is_finite() && ty.is_finite() { Some([tx, ty]) } else { None }
 }
 
 /// Clamps `xr_eye_scanner_lock_button` to a valid choice (`0..=7`), defaulting to `LOCK_BTN_A`.
@@ -415,6 +484,41 @@ impl ScannerLockState {
         }
     }
 
+    /// Side-effect-free read of the active scanner targeting ray for secondary engine consumers
+    /// (`TargetingUser_UpdateLookAtRay` / `GetLookAtObject`), keeping direct look-at raycasts
+    /// aligned with `Hooked_WaTargetingUpdate` regardless of per-frame hook call order.
+    pub fn peek_world_dir(
+        &self,
+        cam_pos: [f32; 3],
+        cam_quat: [f32; 4],
+        live_head_gaze: Option<[f32; 3]>,
+    ) -> Option<[f32; 3]> {
+        if !cam_pos.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let (_, cam_fwd, _) = camera_basis_from_quat(cam_quat)?;
+
+        if self.locked {
+            let locked_dir = self
+                .tracked_world_point
+                .and_then(|pt| {
+                    let diff = [pt[0] - cam_pos[0], pt[1] - cam_pos[1], pt[2] - cam_pos[2]];
+                    if dot3(diff, diff) > 0.0025 {
+                        normalize3(diff)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(self.locked_world_dir);
+            if dot3(cam_fwd, locked_dir) >= OPPOSITE_DOT_LIMIT {
+                return Some(locked_dir);
+            }
+        }
+
+        let head_gaze = live_head_gaze?;
+        head_gaze_to_world_dir(cam_quat, head_gaze)
+    }
+
     /// Computes the world-space targeting ray for this frame while the scanner is active.
     ///
     /// - When locked: aims at the tracked entity's live world point (or the frozen lock ray fallback).
@@ -647,5 +751,69 @@ mod tests {
         assert!(lock_button_conflict_warning(LOCK_BTN_RIGHT_GRIP, true, false, true, true).unwrap().to_str().unwrap().contains("Hold the gun by the grip"));
         assert!(lock_button_conflict_warning(LOCK_BTN_LT, false, false, true, true).unwrap().to_str().unwrap().contains("Scanner Zoom"));
         assert!(lock_button_conflict_warning(LOCK_BTN_RT, false, false, true, true).unwrap().to_str().unwrap().contains("firing weapons"));
+    }
+
+    #[test]
+    fn peek_world_dir_holds_locked_target_when_head_sweeps_across_other_targets() {
+        let mut st = ScannerLockState::new();
+        let cam = [0.0, 0.0, 1.7];
+        // Live gaze aimed 20 deg right onto target NPC/vehicle at (3.64, 10.0, 1.7)
+        let rad = 20.0_f32.to_radians();
+        let live = st.resolve_world_dir(cam, ID_Q, Some([rad.sin(), 0.0, -rad.cos()])).unwrap();
+        st.note_scanned_entity(0xCAFE);
+        assert_eq!(st.toggle_lock(), Some(true));
+        // Vehicle world origin sits 3.2 m away from the hood point we looked at (within 4.0 m limit)
+        assert!(st.update_entity_world_pos(0xCAFE, Some([0.44, 10.0, 1.7]), 0.016));
+
+        // Turn head 45 deg left over another NPC/vehicle; peek_world_dir (used by TargetingUser_UpdateLookAtRay)
+        // must still return the locked target direction and must NOT mutate or drop lock.
+        let half_left = 22.5_f32.to_radians();
+        let yaw_left45 = [0.0, 0.0, half_left.sin(), half_left.cos()];
+        let peeked = st.peek_world_dir(cam, yaw_left45, Some([0.0, 0.0, -1.0])).unwrap();
+        approx(peeked[0], live[0], 1e-3);
+        approx(peeked[1], live[1], 1e-3);
+        approx(peeked[2], live[2], 1e-3);
+        assert!(st.is_locked());
+    }
+
+    #[test]
+    fn gaze_to_reticle_translation_projects_angles_scale_and_clamps() {
+        // Straight ahead with gaze_y = 0 -> reticle at (0, 0)
+        let center = gaze_to_reticle_translation([0.0, 0.0, -1.0], 0.0, 65.4, 2076.5, [0.75, 0.75], [1500.0, 840.0]).unwrap();
+        approx(center[0], 0.0, 1e-3);
+        approx(center[1], 0.0, 1e-3);
+
+        // 15 deg right, horizontal, gaze_y = 0, panel_fov = 65.4 deg, half_h = 2076.5, overlay scale = 0.75
+        let rad15 = 15.0_f32.to_radians();
+        let expected_tx = (rad15.tan() / (32.7_f32.to_radians().tan())) * 2076.5 / 0.75;
+        let right = gaze_to_reticle_translation([rad15.sin(), 0.0, -rad15.cos()], 0.0, 65.4, 2076.5, [0.75, 0.75], [1500.0, 840.0]).unwrap();
+        approx(right[0], expected_tx, 0.25);
+        approx(right[1], 0.0, 1e-3);
+
+        // Looking straight horizontal when panel centre is pitched down by gaze_y = -0.1 -> reticle shifts UP (-Y in ink)
+        let expected_ty = -((0.0 - (-0.1)) / (32.7_f32.to_radians().tan())) * 2076.5 / 0.75;
+        let up = gaze_to_reticle_translation([0.0, 0.0, -1.0], -0.1, 65.4, 2076.5, [0.75, 0.75], [1500.0, 840.0]).unwrap();
+        approx(up[0], 0.0, 1e-3);
+        approx(up[1], expected_ty, 0.25);
+        assert!(up[1] < 0.0);
+
+        // Extreme gaze clamps cleanly inside overlay bounds
+        let extreme = gaze_to_reticle_translation([0.85, -0.5, -0.2], 0.0, 65.4, 2076.5, [0.75, 0.75], [1500.0, 840.0]).unwrap();
+        approx(extreme[0], 1500.0, 1e-3);
+        approx(extreme[1], 840.0, 1e-3);
+
+        // Invalid / behind gaze returns None
+        assert!(gaze_to_reticle_translation([0.0, 0.0, 0.5], 0.0, 65.4, 2076.5, [0.75, 0.75], [1500.0, 840.0]).is_none());
+        assert!(gaze_to_reticle_translation([f32::NAN, 0.0, -1.0], 0.0, 65.4, 2076.5, [0.75, 0.75], [1500.0, 840.0]).is_none());
+    }
+
+    #[test]
+    fn published_locked_flag_round_trips() {
+        publish_locked(false);
+        assert!(!is_published_locked());
+        publish_locked(true);
+        assert!(is_published_locked());
+        publish_locked(false);
+        assert!(!is_published_locked());
     }
 }

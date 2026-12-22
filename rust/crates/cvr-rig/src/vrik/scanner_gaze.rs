@@ -28,9 +28,11 @@ static LOCKED_ENTITY_ATOMIC: AtomicU64 = AtomicU64::new(0);
 static HAS_LIVE_RAY_ATOMIC: AtomicBool = AtomicBool::new(false);
 
 fn sync_atomics(s: &ScannerLockState) {
-    LOCKED_ATOMIC.store(s.is_locked(), Ordering::Release);
+    let locked = s.is_locked();
+    LOCKED_ATOMIC.store(locked, Ordering::Release);
     LOCKED_ENTITY_ATOMIC.store(s.locked_entity_id(), Ordering::Release);
     HAS_LIVE_RAY_ATOMIC.store(s.has_live_ray(), Ordering::Release);
+    cvr_input::scanner_gaze::publish_locked(locked);
 }
 
 fn with_state<T>(f: impl FnOnce(&mut ScannerLockState) -> T) -> T {
@@ -47,7 +49,7 @@ pub fn lock_button() -> i32 {
 }
 
 /// Reads the scanner's live OpenXR head-space gaze direction without touching foveated rendering.
-fn live_head_gaze() -> Option<[f32; 3]> {
+pub fn live_head_gaze() -> Option<[f32; 3]> {
     let mut dir = [0.0f32; 3];
     // SAFETY: `dir` is a valid 3-float buffer.
     if unsafe { cvr_cpp_scanner_eye_gaze(dir.as_mut_ptr()) }
@@ -84,6 +86,15 @@ pub fn locked_entity_id() -> u64 {
 pub fn resolve_targeting_dir(cam_pos: [f32; 3], cam_quat: [f32; 4]) -> Option<[f32; 3]> {
     let gaze = live_head_gaze();
     with_state(|s| s.resolve_world_dir(cam_pos, cam_quat, gaze))
+}
+
+/// Side-effect-free read of the active scanner targeting ray for `TargetingUser_UpdateLookAtRay`
+/// (`story_attention.rs`), keeping REDengine's direct look-at ray (`GetLookAtObject`) aligned with
+/// `Hooked_WaTargetingUpdate` so sweeping headset center across NPCs or vehicles never hijacks lock.
+pub fn resolve_look_at_dir(cam_pos: [f32; 3], cam_quat: [f32; 4]) -> Option<[f32; 3]> {
+    let gaze = live_head_gaze();
+    let g = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    g.peek_world_dir(cam_pos, cam_quat, gaze)
 }
 
 /// Called from `xinput.rs` when the configured lock button fires while eye-tracked scanner targeting is active.

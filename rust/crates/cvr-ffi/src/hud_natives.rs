@@ -930,6 +930,36 @@ fn hud_design_scale() -> f32 {
     }
     cmin(width / 3840.0, height / 2160.0)
 }
+/// Half-height of the `SURVEILLANCE` HUD canvas in 3840x2160 ink design units (accounting for engine stereo's
+/// `to_eye_root` ratio), used by `scanner_hud` to project head-space eye gaze onto `scanner_overlay/crosshair`.
+pub(crate) fn scanner_design_half_height() -> Option<f32> {
+    // SAFETY: exports of the C++ half written on the game thread by `panel_update_untimed`.
+    let (width, height) = unsafe {
+        (
+            core::ptr::read_volatile(&raw const CyberpunkVR_HudRootWidth),
+            core::ptr::read_volatile(&raw const CyberpunkVR_HudRootHeight),
+        )
+    };
+    if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+        return None;
+    }
+    let scale = cmin(width / 3840.0, height / 2160.0);
+    let ratio = cvr_render::engine_stereo::cvr_engine_stereo_hud_design_ratio(width, height);
+    let px_per_design = scale * if ratio.is_finite() && ratio > 0.01 { ratio } else { 1.0 };
+    if px_per_design > 1e-4 {
+        Some(height / (2.0 * px_per_design))
+    } else {
+        None
+    }
+}
+/// Marks an ink widget visually dirty via `FlagForVisualInvalidation` so separate-window HUD textures repaint.
+pub(crate) fn invalidate_widget(widget: &Handle) {
+    if widget.is_null() || !verified() {
+        return;
+    }
+    // SAFETY: verified FlagForVisualInvalidation address and live widget handle on the game's main thread.
+    unsafe { invalidate(widget.instance as usize) };
+}
 /// Native separate-window textures grow but do not shrink: a smaller requested crop is drawn at their top-left while
 /// the HUD slot still uses the allocation's full size. Keep the content's centre in that actual texture.
 fn keep_crop_centered(

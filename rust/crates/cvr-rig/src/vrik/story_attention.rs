@@ -256,6 +256,50 @@ fn turn_toward(transform: &mut [f32; 8], point: &[f32; 3]) -> bool {
     true
 }
 
+/// Rotate a look-at ray transform (`[pos.xyz, 1, q.xyzw]`; forward = `+Y`) onto unit world direction `dir`
+/// by the shortest arc, preserving camera position and roll.
+fn turn_along_dir(transform: &mut [f32; 8], dir: &[f32; 3]) -> bool {
+    use cvr_body::cmath::sqrt;
+    if transform.iter().any(|v| !v.is_finite()) || dir.iter().any(|v| !v.is_finite()) {
+        return false;
+    }
+    let dl = sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+    if !(0.5..=1.5).contains(&dl) {
+        return false;
+    }
+    let n = transform[4] * transform[4] + transform[5] * transform[5] + transform[6] * transform[6] + transform[7] * transform[7];
+    if !(0.5..=1.5).contains(&n) {
+        return false;
+    }
+    let inv = 1.0 / sqrt(n);
+    let (x, y, z, w) = (transform[4] * inv, transform[5] * inv, transform[6] * inv, transform[7] * inv);
+    let to = [dir[0] / dl, dir[1] / dl, dir[2] / dl];
+    let from = [2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w)];
+    let dot = from[0] * to[0] + from[1] * to[1] + from[2] * to[2];
+    let mut a = if dot < -0.9999 {
+        [2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y), 0.0]
+    } else {
+        [
+            from[1] * to[2] - from[2] * to[1],
+            from[2] * to[0] - from[0] * to[2],
+            from[0] * to[1] - from[1] * to[0],
+            1.0 + dot,
+        ]
+    };
+    let an = sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2] + a[3] * a[3]);
+    if !an.is_finite() || an <= 1e-6 {
+        return false;
+    }
+    for v in a.iter_mut() {
+        *v /= an;
+    }
+    transform[4] = a[3] * x + a[0] * w + a[1] * z - a[2] * y;
+    transform[5] = a[3] * y - a[0] * z + a[1] * w + a[2] * x;
+    transform[6] = a[3] * z + a[0] * y - a[1] * x + a[2] * w;
+    transform[7] = a[3] * w - a[0] * x - a[1] * y - a[2] * z;
+    true
+}
+
 /// Tilt a look-at ray transform (`[pos.xyz, 1, q.xyzw]`) vertically in camera local space by `atan(tangent_y)`
 /// about local +X (`+Y` forward -> `norm(+Y + tangent_y * +Z)`), matching `weapon_aim::center_head_gaze` exactly.
 fn tilt_gaze_pitch(transform: &mut [f32; 8], tangent_y: f32) -> bool {
@@ -319,6 +363,17 @@ pub unsafe extern "C" fn CvrStoryAttentionAfter(user: usize, transform: *mut f32
         }
         if !is_local_player {
             return;
+        }
+        // Keep REDengine's direct look-at ray (`GetLookAtObject`) aligned with eye-tracked scanner targeting
+        // and target lock so sweeping the headset center across NPCs or vehicles never hijacks a locked scan.
+        if on_foot_gameplay && super::xinput::cvr_input_scanner_vision() == 1 {
+            let cam_pos = [t[0], t[1], t[2]];
+            let cam_quat = [t[4], t[5], t[6], t[7]];
+            if let Some(dir) = super::scanner_gaze::resolve_look_at_dir(cam_pos, cam_quat) {
+                if turn_along_dir(t, &dir) {
+                    return;
+                }
+            }
         }
         if reaching {
             if turn_toward(t, &point) {
