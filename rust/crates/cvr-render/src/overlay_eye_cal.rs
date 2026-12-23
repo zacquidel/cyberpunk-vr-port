@@ -84,6 +84,8 @@ fn persist_vrport_ini() {
     }
 }
 
+const FOVEATED_PAGE: i32 = 6;
+
 /// Starts the 5-point in-VR eye-tracking calibration wizard.
 pub fn start() {
     let now = qpc_now_us();
@@ -93,6 +95,7 @@ pub fn start() {
     rt.last_error = None;
     ACTIVE.store(true, Relaxed);
     drop(rt);
+    crate::ui_rec::cvr_uirec_request(FOVEATED_PAGE);
     cvr_host::log!("[eye-gaze-cal] started 5-point VR eye-tracking calibration\n");
 }
 
@@ -104,6 +107,7 @@ pub fn cancel() {
     ACTIVE.store(false, Relaxed);
     drop(rt);
     if was_active {
+        crate::ui_rec::cvr_uirec_request(FOVEATED_PAGE);
         cvr_host::log!("[eye-gaze-cal] calibration cancelled\n");
     }
 }
@@ -189,6 +193,7 @@ pub(crate) fn tick_from_gaze(now_us: u64, xr_snap: &XrGazeSnapshot) {
         WizardEvent::Solved(res) => {
             eye_gaze::set_calibration(res.calibration);
             persist_vrport_ini();
+            crate::ui_rec::cvr_uirec_request(FOVEATED_PAGE);
             cvr_host::log!(
                 "[eye-gaze-cal] solved: yaw={:+.2} deg pitch={:+.2} deg scale=({:.3}, {:.3}) rms={:.2} deg max={:.2} deg\n",
                 res.calibration.yaw_offset_deg,
@@ -200,12 +205,15 @@ pub(crate) fn tick_from_gaze(now_us: u64, xr_snap: &XrGazeSnapshot) {
             );
         }
         WizardEvent::Failed(err) => {
+            crate::ui_rec::cvr_uirec_request(FOVEATED_PAGE);
             cvr_host::log!("[eye-gaze-cal] {}\n", err.message());
         }
         WizardEvent::Cancelled => {
+            crate::ui_rec::cvr_uirec_request(FOVEATED_PAGE);
             cvr_host::log!("[eye-gaze-cal] calibration cancelled\n");
         }
         WizardEvent::Finished => {
+            crate::ui_rec::cvr_uirec_request(FOVEATED_PAGE);
             cvr_host::log!("[eye-gaze-cal] calibration finished\n");
         }
         WizardEvent::None => {}

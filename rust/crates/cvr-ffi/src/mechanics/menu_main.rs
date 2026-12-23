@@ -1097,7 +1097,7 @@ pub(super) fn open(m: &mut Menu, cam: Option<Cam>, initial: Option<&str>) -> boo
     if !super::menu_vendor::interface_enabled() {
         return false;
     }
-    if m.wait_transition || pre_game() || m.fbt_calibrating {
+    if m.wait_transition || pre_game() || m.fbt_calibrating || cvr_render::overlay_eye_cal::is_active() {
         return false;
     }
     if super::menu_appearance::current() && initial != Some("appearance") {

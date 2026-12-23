@@ -176,12 +176,16 @@ impl View {
         let f = self.offset / self.max_offset().max(1.0);
         ink::call(&mask, "ScrollVertical", &[crate::script_call::Value::Float(f as f32)]);
         self.mask = mask;
-        self.mask_sync = 3;
+        self.mask_sync = 15;
         self.placed = None;
     }
     pub(super) fn scroll_to(&mut self, offset: f64) {
         self.offset = clamp(offset, 0.0, self.max_offset());
         (self.target, self.vel) = (None, 0.0);
+        self.placed = None;
+        if !self.mask.is_null() {
+            self.mask_sync = self.mask_sync.max(15);
+        }
     }
     /// Materializes every item row upfront (for bounded catalogs like the armory spawner) so scrolling to any
     /// offset never reveals unbuilt blank rows.
@@ -257,7 +261,9 @@ impl View {
                 ink::move_to(&self.content, 0.0, 0.0);
                 let f = self.offset / self.max_offset().max(1.0);
                 ink::call(&self.mask, "ScrollVertical", &[crate::script_call::Value::Float(f as f32)]);
-                self.mask_sync = (self.mask_sync - 1).max(0);
+                if dt > 0.0 {
+                    self.mask_sync = (self.mask_sync - 1).max(0);
+                }
             }
             for i in 0..self.items.len() {
                 if self.items[i].canvas.is_null() {
