@@ -643,30 +643,39 @@ fn sync_gaze_reticle(locked: bool) {
 
     let editing = with(|s| s.editing);
     let scanner_active = cvr_rig::vrik::xinput::cvr_input_scanner_vision() == 1;
-    let desired = if editing || !scanner_active {
+    let desired = if editing || !scanner_active || locked {
         with(|s| s.locked_reticle_xy = None);
         [0.0, 0.0]
-    } else if locked {
-        with(|s| *s.locked_reticle_xy.get_or_insert(s.last_reticle_xy))
     } else {
         with(|s| s.locked_reticle_xy = None);
         if let (Some(gaze), Some(half_h)) = (
             cvr_rig::vrik::scanner_gaze::live_head_gaze(),
             crate::hud_natives::scanner_design_half_height(),
         ) {
-            let gaze_y = cvr_xr::gaze::read().0;
             let panel_fov = cvr_settings::lc!(xrHudFov);
             let scale = ancestor_scale(&ch);
             // `crosshair` (773x462) sits centered in `scanner_overlay` (3840x2160); clamping to ±1500/±840
             // keeps the full reticle inside the scanner texture without clipping.
-            cvr_input::scanner_gaze::gaze_to_reticle_translation(
-                gaze,
-                gaze_y,
-                panel_fov,
-                half_h,
-                scale,
-                [1500.0, 840.0],
-            )
+            if let Some(panel_dir) = cvr_input::scanner_gaze::published_panel_gaze() {
+                cvr_input::scanner_gaze::gaze_relative_to_panel_translation(
+                    gaze,
+                    panel_dir,
+                    panel_fov,
+                    half_h,
+                    scale,
+                    [1500.0, 840.0],
+                )
+            } else {
+                let gaze_y = cvr_xr::gaze::read().0;
+                cvr_input::scanner_gaze::gaze_to_reticle_translation(
+                    gaze,
+                    gaze_y,
+                    panel_fov,
+                    half_h,
+                    scale,
+                    [1500.0, 840.0],
+                )
+            }
             .map_or([0.0, 0.0], |[tx, ty]| [f64::from(tx), f64::from(ty)])
         } else {
             [0.0, 0.0]

@@ -178,6 +178,14 @@ fn plan(head: &xr::Posef, finished: bool) -> Plan {
         cvr_body::cmath::atan2(2.0 * (q.w * q.y + q.x * q.z), 1.0 - 2.0 * (q.x * q.x + q.y * q.y))
         // SAFETY: cvr-rig's getter.
     }) + unsafe { cvr_body_yaw_follow_offset() };
+    let scanner_locked = cvr_input::scanner_gaze::is_published_locked();
+    let scanner_gaze_dir = if scanner_locked {
+        cvr_input::scanner_gaze::published_locked_head_gaze().or_else(crate::eye_gaze::scanner_gaze_dir)
+    } else if cvr_input::scanner_gaze::is_scanner_gaze_active() {
+        crate::eye_gaze::scanner_gaze_dir()
+    } else {
+        None
+    };
     let frame = place::Frame {
         orientation: q(head.orientation),
         position: v(head.position),
@@ -192,8 +200,9 @@ fn plan(head: &xr::Posef, finished: bool) -> Plan {
             // SAFETY: a local pose.
             unsafe { cvr_xr::tracking::cvr_xr_get_hand_pose(h as i32, &mut hand) }.then_some(hand.pos)
         }),
-        scanner_locked: cvr_input::scanner_gaze::is_published_locked(),
+        scanner_locked,
         scanner_depth: to_tracking_depth(cvr_input::scanner_gaze::published_target_distance()),
+        scanner_gaze_dir,
     };
     let s = settings();
     let mut state = lock(&STATE);
@@ -202,6 +211,9 @@ fn plan(head: &xr::Posef, finished: bool) -> Plan {
     let mut projected_map = 0;
     for channel in 0..place::CHANNELS as u32 {
         if !switched_on(channel) {
+            if channel == place::SURVEILLANCE {
+                cvr_input::scanner_gaze::publish_panel_gaze(None);
+            }
             // Switched off: the game's slots come back.
             hud_panel::cvr_hud_panel_drop_consumer(channel);
             placer.rest(channel);
@@ -210,6 +222,7 @@ fn plan(head: &xr::Posef, finished: bool) -> Plan {
         let Some(canvas) = hud_panel::latest(channel, finished) else {
             if channel == place::SURVEILLANCE {
                 placer.clear_scanner_anchor();
+                cvr_input::scanner_gaze::publish_panel_gaze(None);
             }
             hud_panel::cvr_hud_panel_set_consumer_ready(false, channel);
             continue;
@@ -227,10 +240,14 @@ fn plan(head: &xr::Posef, finished: bool) -> Plan {
         if canvas.empty && channel != place::MAIN {
             if channel == place::SURVEILLANCE {
                 placer.clear_scanner_anchor();
+                cvr_input::scanner_gaze::publish_panel_gaze(None);
             }
             continue;
         }
         let panel = placer.place(channel, &s, &frame, &place::Canvas { width, height, loot_visible: canvas.loot_visible });
+        if channel == place::SURVEILLANCE {
+            cvr_input::scanner_gaze::publish_panel_gaze(placer.scanner_panel_gaze());
+        }
         let Some(panel) = panel.filter(Panel::drawable) else { continue };
         if channel == place::MAIN {
             main = Some(panel);

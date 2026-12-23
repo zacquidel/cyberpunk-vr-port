@@ -3,7 +3,7 @@
 //! depth), kept in front of the world and out of the way of a hand, of its field of view's size. A frame's panels are
 //! placed against the head that frame was drawn for; cvr-render's hud_frame draws them into the engine's frame through
 //! each eye of it.
-use crate::cmath::{clamp, cos, sin, tan};
+use crate::cmath::{acos, clamp, cos, exp, sin, sqrt, tan};
 use crate::hud::{cvr_hud_head_yaw, DisplayClock, Follow};
 use crate::xr::{rotate_vector, Quat, Vec3};
 
@@ -149,6 +149,10 @@ pub struct Frame {
     pub scanner_locked: bool,
     /// Target distance in tracking metres for the locked `SURVEILLANCE` panel (`0.0` = unknown, fall back to `s.distance`).
     pub scanner_depth: f32,
+    /// Optional OpenXR head-space eye-gaze ray (`+X` right, `+Y` up, `-Z` forward) for `SURVEILLANCE`.
+    /// When unlocked, `Placer` smooths it so the scanner UI glides around the user's gaze without jitter;
+    /// when locked, `Placer` anchors the entire scanner UI rigidly around this exact ray at target depth.
+    pub scanner_gaze_dir: Option<[f32; 3]>,
 }
 /// The channel's canvas: its size, and whether the interaction window shows loot (its own cone).
 #[derive(Clone, Copy, Debug)]
@@ -231,16 +235,156 @@ const CHANNEL: Channel = Channel {
     mode: -1,
     origin: 0,
 };
+#[inline]
+fn dot_v3(a: Vec3, b: Vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+#[inline]
+fn cross_v3(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+#[inline]
+fn norm_v3(v: Vec3) -> Option<Vec3> {
+    if !(v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) {
+        return None;
+    }
+    let len_sq = dot_v3(v, v);
+    if !len_sq.is_finite() || len_sq <= 1e-10 {
+        return None;
+    }
+    let inv = 1.0 / sqrt(len_sq);
+    Some(Vec3 { x: v.x * inv, y: v.y * inv, z: v.z * inv })
+}
+
+#[inline]
+fn norm_dir3(d: [f32; 3]) -> Option<[f32; 3]> {
+    let v = norm_v3(Vec3 { x: d[0], y: d[1], z: d[2] })?;
+    if v.z >= -0.15 {
+        return None;
+    }
+    Some([v.x, v.y, v.z])
+}
+
+/// Converts an orthonormal column basis `(right, up, back)` into a unit quaternion.
+fn quat_from_basis(r: Vec3, u: Vec3, b: Vec3) -> Quat {
+    let trace = r.x + u.y + b.z;
+    let q = if trace > 0.0 {
+        let s = sqrt(trace + 1.0) * 2.0;
+        Quat { x: (u.z - b.y) / s, y: (b.x - r.z) / s, z: (r.y - u.x) / s, w: 0.25 * s }
+    } else if r.x > u.y && r.x > b.z {
+        let s = sqrt(1.0 + r.x - u.y - b.z) * 2.0;
+        Quat { x: 0.25 * s, y: (u.x + r.y) / s, z: (b.x + r.z) / s, w: (u.z - b.y) / s }
+    } else if u.y > b.z {
+        let s = sqrt(1.0 + u.y - r.x - b.z) * 2.0;
+        Quat { x: (u.x + r.y) / s, y: 0.25 * s, z: (b.y + u.z) / s, w: (b.x - r.z) / s }
+    } else {
+        let s = sqrt(1.0 + b.z - r.x - u.y) * 2.0;
+        Quat { x: (b.x + r.z) / s, y: (b.y + u.z) / s, z: 0.25 * s, w: (r.y - u.x) / s }
+    };
+    let n = sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if n.is_finite() && n > 1e-5 {
+        Quat { x: q.x / n, y: q.y / n, z: q.z / n, w: q.w / n }
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+/// Builds a horizon-level panel orientation facing opposite `dir_tracking` (panel `+Z = -dir_tracking`).
+fn panel_orient_along(dir_tracking: Vec3, fallback_head: Quat) -> Quat {
+    let back = Vec3 { x: -dir_tracking.x, y: -dir_tracking.y, z: -dir_tracking.z };
+    let up_ref = if back.y.abs() < 0.98 {
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    } else {
+        rotate_vector(fallback_head, Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    };
+    let Some(right) = norm_v3(cross_v3(up_ref, back)) else { return fallback_head };
+    let up = cross_v3(back, right);
+    quat_from_basis(right, up, back)
+}
+
+/// Builds a panel `(orientation, position)` placed `distance` m along head-space `gaze_dir`.
+fn panel_pose_for_gaze(head_pos: Vec3, head_orient: Quat, gaze_dir: [f32; 3], distance: f32) -> (Quat, Vec3) {
+    let dir_t = norm_v3(rotate_vector(head_orient, Vec3 { x: gaze_dir[0], y: gaze_dir[1], z: gaze_dir[2] }))
+        .unwrap_or_else(|| rotate_vector(head_orient, Vec3 { x: 0.0, y: 0.0, z: -1.0 }));
+    let orient = panel_orient_along(dir_t, head_orient);
+    let pos = Vec3 {
+        x: head_pos.x + dir_t.x * distance,
+        y: head_pos.y + dir_t.y * distance,
+        z: head_pos.z + dir_t.z * distance,
+    };
+    (orient, pos)
+}
+
+/// Deadzone + adaptive exponential smoothing buffer for the eye-tracked `SURVEILLANCE` HUD panel.
+/// Suppresses micro-saccade jitter and keeps surrounding UI (RAM bar, quickhack list, target data)
+/// steady while reading, then glides smoothly to frame deliberate glances across targets.
+#[derive(Clone, Copy, Debug)]
+struct GazePanelSmooth {
+    dir: Option<[f32; 3]>,
+}
+
+impl GazePanelSmooth {
+    const DEADZONE_DEG: f32 = 3.5;
+    const TAU_SLOW_SEC: f32 = 0.16;
+    const TAU_FAST_SEC: f32 = 0.075;
+    const FAST_GLANCE_DEG: f32 = 18.0;
+
+    const fn new() -> Self {
+        Self { dir: None }
+    }
+
+    fn reset(&mut self) {
+        self.dir = None;
+    }
+
+    fn dir(&self) -> Option<[f32; 3]> {
+        self.dir
+    }
+
+    fn update(&mut self, live_gaze: [f32; 3], dt_sec: f32) -> Option<[f32; 3]> {
+        let target = norm_dir3(live_gaze)?;
+        let Some(cur) = self.dir else {
+            self.dir = Some(target);
+            return Some(target);
+        };
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 { clamp(dt_sec, 0.0, 0.25) } else { 0.0 };
+        let dot = clamp(cur[0] * target[0] + cur[1] * target[1] + cur[2] * target[2], -1.0, 1.0);
+        let angle_deg = acos(dot) / RAD;
+        if angle_deg <= Self::DEADZONE_DEG {
+            return Some(cur);
+        }
+        if dt <= 0.0 {
+            return Some(cur);
+        }
+        let t_fast = clamp((angle_deg - Self::DEADZONE_DEG) / (Self::FAST_GLANCE_DEG - Self::DEADZONE_DEG), 0.0, 1.0);
+        let tau = Self::TAU_SLOW_SEC + (Self::TAU_FAST_SEC - Self::TAU_SLOW_SEC) * t_fast;
+        let alpha = 1.0 - exp(-dt / tau);
+        let blended = [
+            cur[0] + (target[0] - cur[0]) * alpha,
+            cur[1] + (target[1] - cur[1]) * alpha,
+            cur[2] + (target[2] - cur[2]) * alpha,
+        ];
+        if let Some(next) = norm_dir3(blended) {
+            self.dir = Some(next);
+            Some(next)
+        } else {
+            Some(cur)
+        }
+    }
+}
+
 /// Frozen 3D tracking-space anchor for `SURVEILLANCE` while `Frame::scanner_locked` is held.
-/// Placing the panel at the target's actual tracking depth (`distance`) along the locked frustum
-/// keeps the angular size identical (`2 * distance * tan(panel_fov / 2)`) while seating the red
-/// reticle at the target's real stereo depth to eliminate parallax.
+/// Placing the panel at the target's actual tracking depth (`distance`) along the locked target
+/// ray keeps the angular size identical (`2 * distance * tan(panel_fov / 2)`) while surrounding
+/// the locked target in real stereo space (`infinity: false`) with zero parallax.
 #[derive(Clone, Copy, Debug)]
 struct ScannerAnchor {
     origin: u64,
     head_pos: Vec3,
-    orientation: Quat,
-    gaze_y: f32,
+    dir_tracking: Vec3,
+    panel_orient: Quat,
     panel_fov: f32,
     has_target_depth: bool,
     panel: Panel,
@@ -250,23 +394,26 @@ impl ScannerAnchor {
     fn build(
         origin: u64,
         head_pos: Vec3,
-        orientation: Quat,
-        gaze_y: f32,
+        dir_tracking: Vec3,
+        panel_orient: Quat,
         panel_fov: f32,
         distance: f32,
         aspect: f32,
         has_target_depth: bool,
     ) -> Self {
-        let o = rotate_vector(orientation, Vec3 { x: 0.0, y: distance * gaze_y, z: -distance });
         let height = 2.0 * distance * tan(panel_fov * 0.5);
         let panel = Panel {
-            orientation,
-            position: Vec3 { x: head_pos.x + o.x, y: head_pos.y + o.y, z: head_pos.z + o.z },
+            orientation: panel_orient,
+            position: Vec3 {
+                x: head_pos.x + dir_tracking.x * distance,
+                y: head_pos.y + dir_tracking.y * distance,
+                z: head_pos.z + dir_tracking.z * distance,
+            },
             width: height * aspect,
             height,
             infinity: false,
         };
-        Self { origin, head_pos, orientation, gaze_y, panel_fov, has_target_depth, panel }
+        Self { origin, head_pos, dir_tracking, panel_orient, panel_fov, has_target_depth, panel }
     }
 }
 
@@ -277,6 +424,7 @@ pub struct Placer {
     anchor_distance: f32,
     clearance_distance: [f32; 2],
     hand_out_scale: [f32; 2],
+    scanner_gaze_smooth: GazePanelSmooth,
     scanner_anchor: Option<ScannerAnchor>,
 }
 impl Default for Placer {
@@ -291,17 +439,24 @@ impl Placer {
             anchor_distance: 0.0,
             clearance_distance: [0.0; 2],
             hand_out_scale: [1.0, 1.0],
+            scanner_gaze_smooth: GazePanelSmooth::new(),
             scanner_anchor: None,
         }
+    }
+    /// Current smoothed OpenXR head-space direction aimed at by the `SURVEILLANCE` panel (`None` if head-centered).
+    pub fn scanner_panel_gaze(&self) -> Option<[f32; 3]> {
+        self.scanner_gaze_smooth.dir()
     }
     /// Releases any 3D-space anchor latched for `SURVEILLANCE` while a scanner target was locked.
     pub fn clear_scanner_anchor(&mut self) {
         self.scanner_anchor = None;
+        self.scanner_gaze_smooth.reset();
     }
     /// The channel is not shown (switched off, a menu): its follow starts afresh next time.
     pub fn rest(&mut self, channel: u32) {
         if channel == SURVEILLANCE {
             self.scanner_anchor = None;
+            self.scanner_gaze_smooth.reset();
         }
         if let Some(c) = self.channels.get_mut(channel as usize) {
             c.follow.valid = false;
@@ -334,8 +489,8 @@ impl Placer {
                         anc = ScannerAnchor::build(
                             anc.origin,
                             anc.head_pos,
-                            anc.orientation,
-                            anc.gaze_y,
+                            anc.dir_tracking,
+                            anc.panel_orient,
                             anc.panel_fov,
                             target_d,
                             aspect,
@@ -377,6 +532,9 @@ impl Placer {
             c.clock = DisplayClock::default();
             c.origin = f.origin;
             c.mode = wanted_mode;
+            if channel == SURVEILLANCE {
+                self.scanner_gaze_smooth.reset();
+            }
         }
         let dt = c.clock.step(f.time_ns);
         let q = f.orientation;
@@ -433,14 +591,37 @@ impl Placer {
         if channel == SURVEILLANCE && f.scanner_locked {
             let has_depth = f.scanner_depth.is_finite() && f.scanner_depth > 0.25;
             let target_d = if has_depth { clamp(f.scanner_depth, 0.65, 60.0) } else { distance };
-            let anc = ScannerAnchor::build(f.origin, h, f.orientation, f.gaze_y, panel_fov, target_d, aspect, has_depth);
+            let (dir_t, panel_orient) = if let Some(locked_gaze) = f.scanner_gaze_dir.and_then(norm_dir3) {
+                self.scanner_gaze_smooth.dir = Some(locked_gaze);
+                let dt_vec = norm_v3(rotate_vector(f.orientation, Vec3 { x: locked_gaze[0], y: locked_gaze[1], z: locked_gaze[2] }))
+                    .unwrap_or_else(|| rotate_vector(f.orientation, Vec3 { x: 0.0, y: f.gaze_y, z: -1.0 }));
+                (dt_vec, panel_orient_along(dt_vec, f.orientation))
+            } else {
+                let local = norm_v3(Vec3 { x: 0.0, y: f.gaze_y, z: -1.0 }).unwrap_or(Vec3 { x: 0.0, y: 0.0, z: -1.0 });
+                (rotate_vector(f.orientation, local), f.orientation)
+            };
+            let anc = ScannerAnchor::build(f.origin, h, dir_t, panel_orient, panel_fov, target_d, aspect, has_depth);
             self.scanner_anchor = Some(anc);
             return Some(anc.panel);
         }
-        let (orientation, position) = if head_locked {
+        let (orientation, position) = if channel == SURVEILLANCE {
+            if let Some(live_gaze) = f.scanner_gaze_dir {
+                if let Some(panel_gaze) = self.scanner_gaze_smooth.update(live_gaze, dt) {
+                    panel_pose_for_gaze(h, f.orientation, panel_gaze, distance)
+                } else {
+                    self.scanner_gaze_smooth.reset();
+                    let o = rotate_vector(f.orientation, Vec3 { x: 0.0, y: distance * f.gaze_y, z: -distance });
+                    (f.orientation, Vec3 { x: h.x + o.x, y: h.y + o.y, z: h.z + o.z })
+                }
+            } else {
+                self.scanner_gaze_smooth.reset();
+                let o = rotate_vector(f.orientation, Vec3 { x: 0.0, y: distance * f.gaze_y, z: -distance });
+                (f.orientation, Vec3 { x: h.x + o.x, y: h.y + o.y, z: h.z + o.z })
+            }
+        } else if head_locked {
             // A zero cone follows the complete head immediately. Unify both SURVEILLANCE (scanner) and
             // INTERACTION (looting / world prompts) on the angular-midpoint vertical gaze centre.
-            let gaze_y = if channel == SURVEILLANCE || channel == INTERACTION { f.gaze_y } else { 0.0 };
+            let gaze_y = if channel == INTERACTION { f.gaze_y } else { 0.0 };
             let o = rotate_vector(f.orientation, Vec3 { x: 0.0, y: distance * gaze_y, z: -distance });
             (f.orientation, Vec3 { x: h.x + o.x, y: h.y + o.y, z: h.z + o.z })
         } else {
@@ -506,6 +687,7 @@ mod tests {
             hands: [None; 2],
             scanner_locked: false,
             scanner_depth: 0.0,
+            scanner_gaze_dir: None,
         }
     }
     const CANVAS: Canvas = Canvas { width: 1864, height: 2016, loot_visible: false };
@@ -613,6 +795,76 @@ mod tests {
         let back_unlocked = p.place(SURVEILLANCE, &s, &Frame { scanner_locked: false, origin: 2, ..frame(-0.4, 1_033_000_000) }, &CANVAS).unwrap();
         assert!(back_unlocked.infinity);
         assert_eq!(back_unlocked.orientation, frame(-0.4, 1_033_000_000).orientation);
+    }
+    #[test]
+    fn gaze_aimed_surveillance_smooths_unlocked_and_anchors_sidewalk_target_on_lock() {
+        let (mut p, s) = (Placer::new(), settings());
+        let straight = [0.0, 0.0, -1.0];
+        let initial_f = Frame { scanner_gaze_dir: Some(straight), ..frame(0.0, 1_000_000_000) };
+        let initial = p.place(SURVEILLANCE, &s, &initial_f, &CANVAS).unwrap();
+        assert!(initial.infinity);
+        assert!(near(initial.position.x, 0.0) && near(initial.position.z, -1.5));
+        assert_eq!(p.scanner_panel_gaze(), Some(straight));
+
+        // 2 deg jitter sits inside the 3.5 deg deadzone: panel holds completely steady
+        let jitter_rad = 2.0 * RAD;
+        let jitter = [sin(jitter_rad), 0.0, -cos(jitter_rad)];
+        let steady = p.place(SURVEILLANCE, &s, &Frame { scanner_gaze_dir: Some(jitter), ..frame(0.0, 1_016_000_000) }, &CANVAS).unwrap();
+        assert_eq!(steady.position, initial.position);
+        assert_eq!(p.scanner_panel_gaze(), Some(straight));
+
+        // 25 deg sidewalk glance right: glides smoothly toward sidewalk (neither frozen at 0 nor snapped instantaneously to 25 deg)
+        let glance_rad = 25.0 * RAD;
+        let sidewalk = [sin(glance_rad), 0.0, -cos(glance_rad)];
+        let mid = p.place(SURVEILLANCE, &s, &Frame { scanner_gaze_dir: Some(sidewalk), ..frame(0.0, 1_032_000_000) }, &CANVAS).unwrap();
+        let target_x_1p5 = 1.5 * sin(glance_rad);
+        assert!(mid.position.x > 0.05 && mid.position.x < target_x_1p5 - 0.1, "expected smooth glide, got x={}", mid.position.x);
+        let mid_gaze = p.scanner_panel_gaze().unwrap();
+        assert!(mid_gaze[0] > 0.02 && mid_gaze[0] < sidewalk[0]);
+
+        // Larger glance converges faster than a small glance above deadzone over the same step
+        let mut p_small = Placer::new();
+        p_small.place(SURVEILLANCE, &s, &initial_f, &CANVAS).unwrap();
+        let small_rad = 6.0 * RAD;
+        let small_dir = [sin(small_rad), 0.0, -cos(small_rad)];
+        p_small.place(SURVEILLANCE, &s, &Frame { scanner_gaze_dir: Some(small_dir), ..frame(0.0, 1_016_000_000) }, &CANVAS).unwrap();
+        let small_frac = p_small.scanner_panel_gaze().unwrap()[0] / small_dir[0];
+        let large_frac = mid_gaze[0] / sidewalk[0];
+        assert!(large_frac > small_frac, "expected faster adaptive glide for large glance ({large_frac} vs {small_frac})");
+
+        // Lock onto sidewalk target at 12 m while headset stays pointed straight down the empty street (yaw = 0)
+        let lock_f = Frame { scanner_locked: true, scanner_depth: 12.0, scanner_gaze_dir: Some(sidewalk), ..frame(0.0, 1_048_000_000) };
+        let locked = p.place(SURVEILLANCE, &s, &lock_f, &CANVAS).unwrap();
+        assert!(!locked.infinity);
+        assert!(near(locked.position.x, 12.0 * sin(glance_rad)), "locked panel x={}", locked.position.x);
+        assert!(near(locked.position.z, -12.0 * cos(glance_rad)), "locked panel z={}", locked.position.z);
+        assert!(near(locked.position.y, 1.7));
+        // Panel orientation faces back toward head along the sidewalk ray (horizon-level: no roll)
+        let panel_fwd = rotate_vector(locked.orientation, Vec3 { x: 0.0, y: 0.0, z: -1.0 });
+        assert!(near(panel_fwd.x, sidewalk[0]) && near(panel_fwd.y, 0.0) && near(panel_fwd.z, sidewalk[2]));
+        let panel_up = rotate_vector(locked.orientation, Vec3 { x: 0.0, y: 1.0, z: 0.0 });
+        assert!(near(panel_up.y, 1.0));
+
+        // Late depth upgrade preserves the exact locked sidewalk ray (not headset center)
+        p.clear_scanner_anchor();
+        assert!(p.scanner_panel_gaze().is_none());
+        let lock_no_depth = Frame { scanner_locked: true, scanner_depth: 0.0, scanner_gaze_dir: Some(sidewalk), ..frame(0.0, 1_064_000_000) };
+        let init_lock = p.place(SURVEILLANCE, &s, &lock_no_depth, &CANVAS).unwrap();
+        assert!(near(init_lock.position.x, 1.5 * sin(glance_rad)));
+        let upgraded = p.place(
+            SURVEILLANCE,
+            &s,
+            &Frame { scanner_locked: true, scanner_depth: 10.0, scanner_gaze_dir: Some([-0.5, 0.0, -0.866]), ..frame(-0.6, 1_080_000_000) },
+            &CANVAS,
+        ).unwrap();
+        assert!(near(upgraded.position.x, 10.0 * sin(glance_rad)));
+        assert!(near(upgraded.position.z, -10.0 * cos(glance_rad)));
+        assert_eq!(upgraded.orientation, init_lock.orientation);
+
+        // Dropping eye gaze cleanly resets smoother and falls back to head center
+        let fallback = p.place(SURVEILLANCE, &s, &Frame { scanner_locked: false, scanner_gaze_dir: None, ..frame(0.0, 1_096_000_000) }, &CANVAS).unwrap();
+        assert!(p.scanner_panel_gaze().is_none());
+        assert!(near(fallback.position.x, 0.0) && near(fallback.position.z, -1.5) && fallback.infinity);
     }
     #[test]
     fn an_infinity_panel_cancels_the_eye() {

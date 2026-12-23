@@ -33,6 +33,7 @@ fn sync_atomics(s: &ScannerLockState) {
     LOCKED_ENTITY_ATOMIC.store(s.locked_entity_id(), Ordering::Release);
     HAS_LIVE_RAY_ATOMIC.store(s.has_live_ray(), Ordering::Release);
     cvr_input::scanner_gaze::publish_locked(locked);
+    cvr_input::scanner_gaze::publish_locked_head_gaze(s.locked_head_gaze());
     let tracked_dist = s.locked_target_distance();
     if tracked_dist > 0.25 {
         cvr_input::scanner_gaze::publish_target_distance(tracked_dist);
@@ -90,6 +91,7 @@ pub fn locked_entity_id() -> u64 {
 
 /// Called from `Hooked_WaTargetingUpdate` while `scanner_active` is true.
 pub fn resolve_targeting_dir(cam_pos: [f32; 3], cam_quat: [f32; 4]) -> Option<[f32; 3]> {
+    cvr_input::scanner_gaze::publish_scanner_gaze_active(true);
     let gaze = live_head_gaze();
     with_state(|s| s.resolve_world_dir(cam_pos, cam_quat, gaze))
 }
@@ -116,7 +118,9 @@ pub fn unlock_if_opposite() {
 
 /// Clears scanner target lock when the scanner closes or a menu/popup/braindance interrupts it.
 pub fn on_scanner_inactive() {
+    cvr_input::scanner_gaze::publish_scanner_gaze_active(false);
     if !LOCKED_ATOMIC.load(Ordering::Acquire) && !HAS_LIVE_RAY_ATOMIC.load(Ordering::Acquire) {
+        cvr_input::scanner_gaze::publish_locked_head_gaze(None);
         cvr_input::scanner_gaze::publish_target_distance(0.0);
         return;
     }
