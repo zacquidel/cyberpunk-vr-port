@@ -99,6 +99,8 @@ pub struct Settings {
     pub cal_scale_x: f32,
     /// Vertical gaze calibration angular gain (`0.50..=1.80`).
     pub cal_scale_y: f32,
+    /// 0 = auto-timer calibration advance (default); 1 = press-and-hold either trigger to capture each dot.
+    pub cal_manual_advance: i32,
 }
 const DEFAULTS: Settings = Settings {
     enabled: 0,
@@ -109,6 +111,7 @@ const DEFAULTS: Settings = Settings {
     cal_pitch_deg: 0.0,
     cal_scale_x: 1.0,
     cal_scale_y: 1.0,
+    cal_manual_advance: 0,
 };
 impl Default for Settings {
     fn default() -> Self {
@@ -648,6 +651,7 @@ pub fn normalize(mut s: Settings) -> Settings {
     s.cal_pitch_deg = cal.pitch_offset_deg;
     s.cal_scale_x = cal.scale_x;
     s.cal_scale_y = cal.scale_y;
+    s.cal_manual_advance = (s.cal_manual_advance != 0) as i32;
     s
 }
 pub fn get_settings() -> Settings {
@@ -682,6 +686,16 @@ pub fn set_enabled(enabled: bool) {
     g.settings.enabled = next;
     g.status.enabled = enabled;
     ENABLED.store(enabled, Ordering::Release);
+}
+
+/// Returns whether the eye-tracking calibration wizard uses manual press-and-hold trigger advance.
+pub fn manual_advance() -> bool {
+    state().settings.cal_manual_advance != 0
+}
+
+/// Updates whether the eye-tracking calibration wizard uses manual press-and-hold trigger advance.
+pub fn set_manual_advance(enabled: bool) {
+    state().settings.cal_manual_advance = i32::from(enabled);
 }
 
 /// Returns the current eye-gaze calibration parameters.
@@ -846,6 +860,9 @@ pub unsafe fn parse_setting(line: *const c_char) -> bool {
         } else if scan(line, c"xr_eye_gaze_cal_scale_y = %f", &[ptr(&mut amount)]) == 1 {
             s.cal_scale_y = amount;
             true
+        } else if scan(line, c"xr_eye_gaze_cal_manual_advance = %d", &[ptr(&mut number)]) == 1 {
+            s.cal_manual_advance = number;
+            true
         } else {
             false
         }
@@ -867,7 +884,7 @@ pub fn apply_pending() {
 pub fn settings_text(s: Settings) -> std::ffi::CString {
     let s = normalize(s);
     format(
-        c"xr_eye_tracked_foveation=%d\nxr_eye_gaze_smoothing=%.2f\nxr_eye_gaze_deadzone=%.2f\nxr_eye_gaze_cal_enabled=%d\nxr_eye_gaze_cal_yaw_deg=%.2f\nxr_eye_gaze_cal_pitch_deg=%.2f\nxr_eye_gaze_cal_scale_x=%.3f\nxr_eye_gaze_cal_scale_y=%.3f\n",
+        c"xr_eye_tracked_foveation=%d\nxr_eye_gaze_smoothing=%.2f\nxr_eye_gaze_deadzone=%.2f\nxr_eye_gaze_cal_enabled=%d\nxr_eye_gaze_cal_yaw_deg=%.2f\nxr_eye_gaze_cal_pitch_deg=%.2f\nxr_eye_gaze_cal_scale_x=%.3f\nxr_eye_gaze_cal_scale_y=%.3f\nxr_eye_gaze_cal_manual_advance=%d\n",
         &[
             Arg::I(s.enabled),
             Arg::F(s.smoothing as f64),
@@ -877,6 +894,7 @@ pub fn settings_text(s: Settings) -> std::ffi::CString {
             Arg::F(s.cal_pitch_deg as f64),
             Arg::F(s.cal_scale_x as f64),
             Arg::F(s.cal_scale_y as f64),
+            Arg::I(s.cal_manual_advance),
         ],
     )
 }
@@ -1721,6 +1739,7 @@ mod tests {
         let l6 = CString::new("xr_eye_gaze_cal_pitch_deg = -6.25").unwrap();
         let l7 = CString::new("xr_eye_gaze_cal_scale_x = 1.050").unwrap();
         let l8 = CString::new("xr_eye_gaze_cal_scale_y = 0.920").unwrap();
+        let l9 = CString::new("xr_eye_gaze_cal_manual_advance = 1").unwrap();
         seed_pending();
         unsafe {
             assert!(parse_setting(l1.as_ptr()));
@@ -1731,6 +1750,7 @@ mod tests {
             assert!(parse_setting(l6.as_ptr()));
             assert!(parse_setting(l7.as_ptr()));
             assert!(parse_setting(l8.as_ptr()));
+            assert!(parse_setting(l9.as_ptr()));
         }
         apply_pending();
         let s = get_settings();
@@ -1745,6 +1765,7 @@ mod tests {
                 cal_pitch_deg: -6.25,
                 cal_scale_x: 1.05,
                 cal_scale_y: 0.92,
+                cal_manual_advance: 1,
             }
         );
         let txt = settings_text(s).into_string().unwrap();
@@ -1756,6 +1777,7 @@ mod tests {
         assert!(txt.contains("xr_eye_gaze_cal_pitch_deg=-6.25"));
         assert!(txt.contains("xr_eye_gaze_cal_scale_x=1.050"));
         assert!(txt.contains("xr_eye_gaze_cal_scale_y=0.920"));
+        assert!(txt.contains("xr_eye_gaze_cal_manual_advance=1"));
 
         // Subsequent poll where keys were deleted from INI reverts to DEFAULTS
         seed_pending();

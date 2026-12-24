@@ -2093,20 +2093,27 @@ fn draw_live_controls_foveated(
             if ui::button(c"Cancel eye calibration") {
                 crate::overlay_eye_cal::cancel();
             }
-            ui::tooltip(c"Stops the active 5-point eye-tracking calibration wizard.");
+            ui::tooltip(c"Stops the active 9-point eye-tracking calibration wizard.");
         } else {
             let eye_ext_ready = gaze_status.extension_enabled
                 && !matches!(gaze_status.state, crate::eye_gaze::TrackingState::Unavailable);
             ui::begin_disabled(!eye_ext_ready);
-            if ui::button(c"Calibrate eye tracking (5-point)") {
+            if ui::button(c"Calibrate eye tracking (9-point)") {
                 crate::overlay_eye_cal::start();
             }
-            tooltip_allow_disabled(c"Closes the VR menu and shows 5 targets (Center, Up, Down, Left, Right). Hold your gaze on each target until the ring fills. Pull both triggers or press Esc to cancel. Saved to vrport.ini and shared with foveated rendering and eye-tracked mods.");
+            tooltip_allow_disabled(c"Closes the VR menu and shows 9 targets (Center, cardinals, and corners). Hold your gaze on each target (auto-timer by default, or press-and-hold either trigger when manual advance is enabled). Pull both triggers or press Esc to cancel. Saved to vrport.ini and shared with foveated rendering and eye-tracked mods.");
             ui::end_disabled();
             if !eye_ext_ready {
                 ui::text_disabled(c"Requires an OpenXR runtime with eye-gaze tracking.", &[]);
             }
         }
+
+        let mut manual_advance = crate::eye_gaze::manual_advance();
+        if ui::checkbox(c"Manual trigger advance", &mut manual_advance) {
+            crate::eye_gaze::set_manual_advance(manual_advance);
+            changed = true;
+        }
+        ui::tooltip(c"When off (default), each calibration dot captures automatically after a brief settle. When on, look at each dot at your own pace and press-and-hold either trigger (~0.6 s) to capture and advance.");
 
         if let Some(res) = crate::overlay_eye_cal::last_solve() {
             ui::text_disabled(

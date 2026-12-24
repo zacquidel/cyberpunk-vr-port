@@ -10,7 +10,7 @@ use std::ffi::CString;
 use std::sync::Mutex;
 
 use cvr_camera::eye_gaze_cal::{
-    self, SolveError, SolveResult, Stage, Wizard, WizardEvent, NUM_TARGETS, TARGET_LABELS,
+    self, AdvanceMode, SolveError, SolveResult, Stage, Wizard, WizardEvent, NUM_TARGETS, TARGET_LABELS,
 };
 use cvr_camera::fbt_helpers::{whiter, with_alpha};
 use cvr_settings::live_controls_ui_state::LiveControlsUiState;
@@ -86,17 +86,22 @@ fn persist_vrport_ini() {
 
 const FOVEATED_PAGE: i32 = 6;
 
-/// Starts the 5-point in-VR eye-tracking calibration wizard.
+/// Starts the 9-point in-VR eye-tracking calibration wizard.
 pub fn start() {
     let now = qpc_now_us();
+    let mode = AdvanceMode::from_manual(eye_gaze::manual_advance());
     let mut rt = lock_rt();
-    rt.wizard.start(now);
+    rt.wizard.start(now, mode);
     rt.last_now_us = now;
     rt.last_error = None;
     ACTIVE.store(true, Relaxed);
     drop(rt);
     crate::ui_rec::cvr_uirec_request(FOVEATED_PAGE);
-    cvr_host::log!("[eye-gaze-cal] started 5-point VR eye-tracking calibration\n");
+    let mode_label = match mode {
+        AdvanceMode::Auto => "auto-timer",
+        AdvanceMode::ManualTrigger => "manual-trigger",
+    };
+    cvr_host::log!("[eye-gaze-cal] started 9-point VR eye-tracking calibration ({mode_label})\n");
 }
 
 /// Cancels the active calibration wizard.
@@ -320,12 +325,14 @@ pub extern "C" fn cvr_overlay_eye_cal() {
     let ipd = cvr_xr::runtime_info::RUNTIME.ipd.load();
     let font = Font::from_raw(cvr_cpp_fbt_font());
 
-    let (stage, progress, settling, tracking_lost, solve_res, solve_err) = {
+    let (stage, mode, progress, settling, waiting_for_trigger, tracking_lost, solve_res, solve_err) = {
         let rt = lock_rt();
         (
             rt.wizard.stage(),
+            rt.wizard.mode(),
             rt.wizard.progress(),
             rt.wizard.is_settling(rt.last_now_us),
+            rt.wizard.is_waiting_for_trigger(),
             rt.wizard.tracking_lost(),
             rt.last_solve,
             rt.last_error,
@@ -362,6 +369,26 @@ pub extern "C" fn cvr_overlay_eye_cal() {
                 ))
                 .ok()
                 .map(|s| (s, NEON_YELLOW))
+            } else if mode == AdvanceMode::ManualTrigger {
+                if waiting_for_trigger {
+                    CString::new(std::format!(
+                        "Eye Calibration ({}/{}): Look at {} and hold either trigger to capture (both triggers / Esc to cancel)",
+                        target_index + 1,
+                        NUM_TARGETS,
+                        label
+                    ))
+                    .ok()
+                    .map(|s| (s, NEON_YELLOW))
+                } else {
+                    CString::new(std::format!(
+                        "Eye Calibration ({}/{}): Keep holding trigger on {}...",
+                        target_index + 1,
+                        NUM_TARGETS,
+                        label
+                    ))
+                    .ok()
+                    .map(|s| (s, NEON_CYAN))
+                }
             } else {
                 CString::new(std::format!(
                     "Eye Calibration ({}/{}): Hold gaze on the {} target (both triggers / Esc to cancel)",
@@ -400,7 +427,7 @@ pub extern "C" fn cvr_overlay_eye_cal() {
 
         match stage {
             Stage::Collecting { target_index } => {
-                // Draw faint reference rings for the other targets so the cross layout is clear
+                // Draw faint reference rings for the other targets so the 9-point grid layout is clear
                 for i in 0..NUM_TARGETS {
                     if i == target_index {
                         continue;
@@ -417,7 +444,7 @@ pub extern "C" fn cvr_overlay_eye_cal() {
                 if let Some(p) = project_px(eye, [0.0; 3], eye_gaze_cal::target_dir(target_index)) {
                     let color = if tracking_lost {
                         NEON_RED
-                    } else if settling {
+                    } else if settling || waiting_for_trigger {
                         NEON_YELLOW
                     } else {
                         NEON_CYAN

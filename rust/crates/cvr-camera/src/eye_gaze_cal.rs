@@ -1,39 +1,61 @@
-//! Pure math, 5-point least-squares solver, and wizard state machine for in-game VR eye-tracking calibration.
+//! Pure math, 9-point least-squares solver, and wizard state machine for in-game VR eye-tracking calibration.
 //!
 //! OpenXR `XR_EXT_eye_gaze_interaction` publishes a head-space (`VIEW`) unit gaze ray `[x, y, z]` (`+X` right,
 //! `+Y` up, `-Z` forward). Per-headset fit, nose bridge position, and runtime drivers (e.g. PSVR2Toolkit) can
 //! introduce systematic pitch/yaw bias and gain error. Calibrating in spherical `(yaw, pitch)` degrees with
-//! independent offset + scale (`cal = raw * scale + offset`) is well-conditioned on a 5-point cross, directly
-//! tunable with manual sliders, and guaranteed to output a forward-facing unit vector.
+//! independent offset + scale (`cal = raw * scale + offset`) on a 9-point grid (center, cardinals, and corners)
+//! with light gain regularization is well-conditioned across the FOV, directly tunable with manual sliders, and
+//! guaranteed to output a forward-facing unit vector.
 
 /// Maximum allowed manual or solved angular offset (degrees) on each axis.
 pub const OFFSET_MAX_DEG: f32 = 25.0;
 /// Allowed angular gain range on each axis.
 pub const SCALE_MIN: f32 = 0.50;
 pub const SCALE_MAX: f32 = 1.80;
+/// Light ridge regularization strength pulling noisy per-axis gain estimates toward `1.0`.
+/// On the 9-point `±22° × ±16°` grid (yaw variance ~2904 deg², pitch variance ~1536 deg²),
+/// `80.0` keeps genuine gain errors within ~0.3% while preventing small fixation noise from inflating edge scale.
+pub const SCALE_REG_LAMBDA: f32 = 80.0;
 /// Maximum calibrated output angle (degrees) to keep gaze rays strictly forward-facing (`dz < -0.06`).
 pub const MAX_OUTPUT_ANGLE_DEG: f32 = 75.0;
 
-/// Number of calibration targets in the 5-point cross wizard.
-pub const NUM_TARGETS: usize = 5;
+/// Number of calibration targets in the 9-point grid wizard.
+pub const NUM_TARGETS: usize = 9;
 
 /// Head-space calibration target angles `[yaw_deg, pitch_deg]` (`+yaw` right, `+pitch` up):
-/// Center, Up, Down, Left, Right — comfortable angles well inside the clear optical sweet spot.
+/// Center followed by a clockwise perimeter (cardinals and corners) at `±22°` yaw, `±16°` pitch
+/// to cover FOV edges/corners while minimizing large saccades between consecutive dots.
 pub const TARGETS_DEG: [[f32; 2]; NUM_TARGETS] = [
     [0.0, 0.0],
-    [0.0, 12.0],
-    [0.0, -12.0],
-    [-15.0, 0.0],
-    [15.0, 0.0],
+    [0.0, 16.0],
+    [22.0, 16.0],
+    [22.0, 0.0],
+    [22.0, -16.0],
+    [0.0, -16.0],
+    [-22.0, -16.0],
+    [-22.0, 0.0],
+    [-22.0, 16.0],
 ];
 
 /// Human-readable target labels matching `TARGETS_DEG`.
-pub const TARGET_LABELS: [&str; NUM_TARGETS] = ["Center", "Up", "Down", "Left", "Right"];
+pub const TARGET_LABELS: [&str; NUM_TARGETS] = [
+    "Center",
+    "Up",
+    "Top-Right",
+    "Right",
+    "Bottom-Right",
+    "Down",
+    "Bottom-Left",
+    "Left",
+    "Top-Left",
+];
 
-/// Grace period after presenting a target before recording samples (allows eye saccade to settle).
-pub const SETTLE_US: u64 = 400_000;
-/// Valid gaze accumulation duration per target.
-pub const COLLECT_US: u64 = 1_100_000;
+/// Grace period after presenting a target before recording samples in auto-timer mode (allows eye saccade to settle).
+pub const SETTLE_US: u64 = 600_000;
+/// Valid gaze accumulation duration per target in auto-timer mode.
+pub const COLLECT_US: u64 = 1_400_000;
+/// Valid gaze accumulation duration per target while holding a trigger in manual-advance mode.
+pub const MANUAL_COLLECT_US: u64 = 600_000;
 /// Minimum valid samples required per target before advancing.
 pub const MIN_SAMPLES_PER_POINT: usize = 12;
 /// Maximum stored samples per target (trimmed mean uses middle 60%).
@@ -185,7 +207,7 @@ pub fn trimmed_mean(values: &[f32]) -> Option<f32> {
     Some(sum / slice.len() as f32)
 }
 
-/// Result of a successful 5-point calibration solve.
+/// Result of a successful 9-point calibration solve.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SolveResult {
     pub calibration: Calibration,
@@ -193,7 +215,7 @@ pub struct SolveResult {
     pub max_error_deg: f32,
 }
 
-/// Reason a 5-point solve was rejected instead of overwriting calibration with bad data.
+/// Reason a 9-point solve was rejected instead of overwriting calibration with bad data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SolveError {
     NonFiniteInput,
@@ -234,50 +256,28 @@ fn solve_axis(raw: &[f32; NUM_TARGETS], target: &[f32; NUM_TARGETS]) -> Result<(
         cov += dr * dt;
     }
 
-    // With ±15 deg horizontal and ±12 deg vertical targets, true gaze variance is >= 288 deg^2.
+    // With 9 targets at ±22 deg yaw and ±16 deg pitch, true gaze variance is >= 1536 deg^2.
     // Reject if variance is tiny (user stared straight ahead or tracker was frozen).
-    if var_r < 8.0 {
+    if var_r < 20.0 {
         return Err(SolveError::DegenerateSpread);
     }
     if cov <= 0.0 {
         return Err(SolveError::InvertedAxis);
     }
 
-    let scale = (cov / var_r).clamp(SCALE_MIN, SCALE_MAX);
+    // Light ridge regularization toward scale = 1.0 prevents small fixation noise or slight
+    // peripheral undershoot from inflating angular gain and degrading edge accuracy.
+    let scale = ((cov + SCALE_REG_LAMBDA) / (var_r + SCALE_REG_LAMBDA)).clamp(SCALE_MIN, SCALE_MAX);
     let offset = (mean_t - scale * mean_r).clamp(-OFFSET_MAX_DEG, OFFSET_MAX_DEG);
     Ok((offset, scale))
 }
 
-/// Solves independent `(offset, scale)` on yaw and pitch from the 5 aggregated raw `[yaw_deg, pitch_deg]` points.
-pub fn solve_five_point(raw_angles_deg: &[[f32; 2]; NUM_TARGETS]) -> Result<SolveResult, SolveError> {
-    let raw_x = [
-        raw_angles_deg[0][0],
-        raw_angles_deg[1][0],
-        raw_angles_deg[2][0],
-        raw_angles_deg[3][0],
-        raw_angles_deg[4][0],
-    ];
-    let raw_y = [
-        raw_angles_deg[0][1],
-        raw_angles_deg[1][1],
-        raw_angles_deg[2][1],
-        raw_angles_deg[3][1],
-        raw_angles_deg[4][1],
-    ];
-    let tgt_x = [
-        TARGETS_DEG[0][0],
-        TARGETS_DEG[1][0],
-        TARGETS_DEG[2][0],
-        TARGETS_DEG[3][0],
-        TARGETS_DEG[4][0],
-    ];
-    let tgt_y = [
-        TARGETS_DEG[0][1],
-        TARGETS_DEG[1][1],
-        TARGETS_DEG[2][1],
-        TARGETS_DEG[3][1],
-        TARGETS_DEG[4][1],
-    ];
+/// Solves independent `(offset, scale)` on yaw and pitch from the 9 aggregated raw `[yaw_deg, pitch_deg]` points.
+pub fn solve_nine_point(raw_angles_deg: &[[f32; 2]; NUM_TARGETS]) -> Result<SolveResult, SolveError> {
+    let raw_x = core::array::from_fn(|i| raw_angles_deg[i][0]);
+    let raw_y = core::array::from_fn(|i| raw_angles_deg[i][1]);
+    let tgt_x = core::array::from_fn(|i| TARGETS_DEG[i][0]);
+    let tgt_y = core::array::from_fn(|i| TARGETS_DEG[i][1]);
 
     let (yaw_offset_deg, scale_x) = solve_axis(&raw_x, &tgt_x)?;
     let (pitch_offset_deg, scale_y) = solve_axis(&raw_y, &tgt_y)?;
@@ -312,6 +312,25 @@ pub fn solve_five_point(raw_angles_deg: &[[f32; 2]; NUM_TARGETS]) -> Result<Solv
     })
 }
 
+/// How the calibration wizard advances from one target to the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdvanceMode {
+    /// Default: automatic settle (`SETTLE_US`) + timed collection (`COLLECT_US`).
+    Auto,
+    /// Optional: user fixates on the dot and presses & holds either trigger for `MANUAL_COLLECT_US`.
+    ManualTrigger,
+}
+
+impl AdvanceMode {
+    pub const fn from_manual(manual: bool) -> Self {
+        if manual {
+            Self::ManualTrigger
+        } else {
+            Self::Auto
+        }
+    }
+}
+
 /// Wizard lifecycle stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -331,16 +350,18 @@ pub enum WizardEvent {
     Failed(SolveError),
 }
 
-/// Pure state machine driving the 5-point in-VR eye-tracking calibration wizard.
+/// Pure state machine driving the 9-point in-VR eye-tracking calibration wizard.
 #[derive(Clone, Debug)]
 pub struct Wizard {
     stage: Stage,
+    mode: AdvanceMode,
     stage_start_us: u64,
     last_progress_us: u64,
     last_tick_us: u64,
     accum_valid_us: u64,
     tracking_lost: bool,
     trigger_armed: bool,
+    holding_manual_trigger: bool,
     samples_yaw: Vec<f32>,
     samples_pitch: Vec<f32>,
     captured: [[f32; 2]; NUM_TARGETS],
@@ -358,12 +379,14 @@ impl Wizard {
     pub const fn new() -> Self {
         Self {
             stage: Stage::Idle,
+            mode: AdvanceMode::Auto,
             stage_start_us: 0,
             last_progress_us: 0,
             last_tick_us: 0,
             accum_valid_us: 0,
             tracking_lost: false,
             trigger_armed: false,
+            holding_manual_trigger: false,
             samples_yaw: Vec::new(),
             samples_pitch: Vec::new(),
             captured: [[0.0; 2]; NUM_TARGETS],
@@ -380,6 +403,10 @@ impl Wizard {
         self.stage
     }
 
+    pub fn mode(&self) -> AdvanceMode {
+        self.mode
+    }
+
     pub fn tracking_lost(&self) -> bool {
         self.tracking_lost
     }
@@ -392,17 +419,29 @@ impl Wizard {
         self.last_error
     }
 
-    /// True during the initial settle grace window for the current target.
+    /// True during the initial settle grace window for the current target in auto-timer mode.
     pub fn is_settling(&self, now_us: u64) -> bool {
-        matches!(self.stage, Stage::Collecting { .. })
+        self.mode == AdvanceMode::Auto
+            && matches!(self.stage, Stage::Collecting { .. })
             && now_us.saturating_sub(self.stage_start_us) < SETTLE_US
+    }
+
+    /// True in manual-trigger mode when collecting a target and waiting for the user to hold a trigger.
+    pub fn is_waiting_for_trigger(&self) -> bool {
+        self.mode == AdvanceMode::ManualTrigger
+            && matches!(self.stage, Stage::Collecting { .. })
+            && !self.holding_manual_trigger
     }
 
     /// Collection progress in `0.0..=1.0` for the current target.
     pub fn progress(&self) -> f32 {
         match self.stage {
             Stage::Collecting { .. } => {
-                let time_p = (self.accum_valid_us as f32 / COLLECT_US as f32).clamp(0.0, 1.0);
+                let target_us = match self.mode {
+                    AdvanceMode::Auto => COLLECT_US,
+                    AdvanceMode::ManualTrigger => MANUAL_COLLECT_US,
+                };
+                let time_p = (self.accum_valid_us as f32 / target_us as f32).clamp(0.0, 1.0);
                 let count_p = (self.samples_yaw.len() as f32 / MIN_SAMPLES_PER_POINT as f32).clamp(0.0, 1.0);
                 time_p.min(count_p)
             }
@@ -411,15 +450,17 @@ impl Wizard {
         }
     }
 
-    /// Starts (or restarts) the 5-point wizard from Target 0 (Center).
-    pub fn start(&mut self, now_us: u64) {
+    /// Starts (or restarts) the 9-point wizard from Target 0 (Center).
+    pub fn start(&mut self, now_us: u64, mode: AdvanceMode) {
         self.stage = Stage::Collecting { target_index: 0 };
+        self.mode = mode;
         self.stage_start_us = now_us;
         self.last_progress_us = now_us;
         self.last_tick_us = now_us;
         self.accum_valid_us = 0;
         self.tracking_lost = false;
         self.trigger_armed = false;
+        self.holding_manual_trigger = false;
         self.samples_yaw.clear();
         self.samples_pitch.clear();
         self.captured = [[0.0; 2]; NUM_TARGETS];
@@ -433,13 +474,14 @@ impl Wizard {
         self.samples_pitch.clear();
         self.accum_valid_us = 0;
         self.tracking_lost = false;
+        self.holding_manual_trigger = false;
     }
 
     /// Advances the wizard by one frame.
     ///
     /// - `raw_dir`: raw (uncalibrated) OpenXR head-space gaze direction.
     /// - `both_triggers`: true when both controller triggers are pulled (cancels during collection, or finishes early during Verify).
-    /// - `any_trigger`: true when either trigger is pulled (finishes Verify early).
+    /// - `any_trigger`: true when either trigger is pulled (captures in `ManualTrigger` mode, or finishes Verify early).
     pub fn tick(
         &mut self,
         now_us: u64,
@@ -459,7 +501,8 @@ impl Wizard {
         };
         self.last_tick_us = self.last_tick_us.max(now_us);
 
-        // Require trigger release before accepting a trigger press (prevents the menu click from immediately cancelling).
+        // Require trigger release before accepting a trigger press (prevents the menu click from immediately
+        // cancelling, and in manual mode prevents a continuous hold from capturing consecutive targets).
         if !self.trigger_armed {
             if !any_trigger {
                 self.trigger_armed = true;
@@ -503,10 +546,29 @@ impl Wizard {
                 }
             }
             Stage::Collecting { target_index } => {
-                if now_us.saturating_sub(self.stage_start_us) < SETTLE_US {
-                    self.tracking_lost = !sample_valid;
-                    return WizardEvent::None;
-                }
+                let collect_us = match self.mode {
+                    AdvanceMode::Auto => {
+                        self.holding_manual_trigger = false;
+                        if now_us.saturating_sub(self.stage_start_us) < SETTLE_US {
+                            self.tracking_lost = !sample_valid;
+                            return WizardEvent::None;
+                        }
+                        COLLECT_US
+                    }
+                    AdvanceMode::ManualTrigger => {
+                        let holding = self.trigger_armed && any_trigger && !both_triggers;
+                        self.holding_manual_trigger = holding;
+                        if !holding {
+                            // Released early or not yet pressed: reset partial samples so the user can re-aim cleanly.
+                            self.samples_yaw.clear();
+                            self.samples_pitch.clear();
+                            self.accum_valid_us = 0;
+                            self.tracking_lost = !sample_valid;
+                            return WizardEvent::None;
+                        }
+                        MANUAL_COLLECT_US
+                    }
+                };
 
                 let raw_ang = if sample_valid { dir_to_angles_deg(raw_dir) } else { None };
                 let Some([yaw, pitch]) = raw_ang else {
@@ -520,7 +582,7 @@ impl Wizard {
                     self.samples_pitch.push(pitch);
                 }
 
-                if self.accum_valid_us < COLLECT_US || self.samples_yaw.len() < MIN_SAMPLES_PER_POINT {
+                if self.accum_valid_us < collect_us || self.samples_yaw.len() < MIN_SAMPLES_PER_POINT {
                     return WizardEvent::None;
                 }
 
@@ -530,15 +592,20 @@ impl Wizard {
                 self.samples_yaw.clear();
                 self.samples_pitch.clear();
                 self.accum_valid_us = 0;
+                self.holding_manual_trigger = false;
                 self.last_progress_us = now_us;
 
                 let next = target_index + 1;
                 if next < NUM_TARGETS {
                     self.stage = Stage::Collecting { target_index: next };
                     self.stage_start_us = now_us;
+                    if self.mode == AdvanceMode::ManualTrigger {
+                        // Require releasing the trigger before capturing the next target.
+                        self.trigger_armed = false;
+                    }
                     WizardEvent::None
                 } else {
-                    match solve_five_point(&self.captured) {
+                    match solve_nine_point(&self.captured) {
                         Ok(result) => {
                             self.last_result = Some(result);
                             self.last_error = None;
@@ -613,31 +680,47 @@ mod tests {
             raw[i][1] = (TARGETS_DEG[i][1] - true_off_y) / true_sy;
         }
 
-        let res = solve_five_point(&raw).expect("solve should succeed");
-        assert!((res.calibration.yaw_offset_deg - true_off_x).abs() < 1e-3);
-        assert!((res.calibration.pitch_offset_deg - true_off_y).abs() < 1e-3);
-        assert!((res.calibration.scale_x - true_sx).abs() < 1e-3);
-        assert!((res.calibration.scale_y - true_sy).abs() < 1e-3);
-        assert!(res.rms_error_deg < 1e-3);
+        let res = solve_nine_point(&raw).expect("solve should succeed");
+        // Light ridge regularization (SCALE_REG_LAMBDA = 80) keeps true gain within ~0.5%
+        assert!((res.calibration.yaw_offset_deg - true_off_x).abs() < 0.05);
+        assert!((res.calibration.pitch_offset_deg - true_off_y).abs() < 0.05);
+        assert!((res.calibration.scale_x - true_sx).abs() < 0.005);
+        assert!((res.calibration.scale_y - true_sy).abs() < 0.005);
+        assert!(res.rms_error_deg < 0.1);
 
         // Verify applying calibration to a raw center gaze recovers straight ahead [0, 0, -1]
         let raw_center_dir = angles_deg_to_dir(raw[0][0], raw[0][1]);
         let cal_center_dir = res.calibration.apply_dir(raw_center_dir);
-        assert!(cal_center_dir[0].abs() < 1e-4);
-        assert!(cal_center_dir[1].abs() < 1e-4);
-        assert!((cal_center_dir[2] + 1.0).abs() < 1e-4);
+        assert!(cal_center_dir[0].abs() < 0.002);
+        assert!(cal_center_dir[1].abs() < 0.002);
+        assert!((cal_center_dir[2] + 1.0).abs() < 0.002);
+    }
+
+    #[test]
+    fn solve_regularization_damps_noisy_undershoot_gain_inflation() {
+        // User slightly undershoots outer targets by 10% (raw = 0.9 * target).
+        // Unregularized OLS would solve scale = 1.111; regularization pulls it slightly closer to 1.0.
+        let mut raw = [[0.0f32; 2]; NUM_TARGETS];
+        for i in 0..NUM_TARGETS {
+            raw[i][0] = TARGETS_DEG[i][0] * 0.90;
+            raw[i][1] = TARGETS_DEG[i][1] * 0.90;
+        }
+        let res = solve_nine_point(&raw).expect("solve should succeed");
+        let unreg = 1.0 / 0.90;
+        assert!(res.calibration.scale_x > 1.0 && res.calibration.scale_x < unreg);
+        assert!(res.calibration.scale_y > 1.0 && res.calibration.scale_y < unreg);
     }
 
     #[test]
     fn solve_rejects_frozen_or_inverted_gaze() {
         let frozen = [[2.0, 5.0]; NUM_TARGETS];
-        assert_eq!(solve_five_point(&frozen), Err(SolveError::DegenerateSpread));
+        assert_eq!(solve_nine_point(&frozen), Err(SolveError::DegenerateSpread));
 
         let mut inverted = TARGETS_DEG;
         for p in &mut inverted {
             p[1] = -p[1];
         }
-        assert_eq!(solve_five_point(&inverted), Err(SolveError::InvertedAxis));
+        assert_eq!(solve_nine_point(&inverted), Err(SolveError::InvertedAxis));
     }
 
     #[test]
@@ -651,10 +734,10 @@ mod tests {
     }
 
     #[test]
-    fn wizard_completes_five_targets_and_verifies() {
+    fn wizard_auto_completes_nine_targets_and_verifies() {
         let mut w = Wizard::new();
         let mut t = 1_000_000u64;
-        w.start(t);
+        w.start(t, AdvanceMode::Auto);
         assert_eq!(w.stage(), Stage::Collecting { target_index: 0 });
 
         let bias_pitch = 5.5_f32; // raw reads 5.5 deg too high
@@ -665,8 +748,8 @@ mod tests {
             let [tx, ty] = TARGETS_DEG[idx];
             let raw_dir = angles_deg_to_dir(tx, ty + bias_pitch);
 
-            // Settle + collect ~1.6s at 50 Hz (20 ms steps)
-            for _ in 0..90 {
+            // Settle (0.6s) + collect (1.4s) = 2.0s at 50 Hz (20 ms steps -> ~100 steps)
+            for _ in 0..120 {
                 t += 20_000;
                 match w.tick(t, true, raw_dir, false, false) {
                     WizardEvent::Solved(res) => {
@@ -683,7 +766,7 @@ mod tests {
             }
         }
 
-        let res = solved.expect("wizard should solve after 5th target");
+        let res = solved.expect("wizard should solve after 9th target");
         assert_eq!(w.stage(), Stage::Verify);
         assert!((res.calibration.pitch_offset_deg + bias_pitch).abs() < 0.05);
         assert!(res.calibration.yaw_offset_deg.abs() < 0.05);
@@ -696,9 +779,86 @@ mod tests {
     }
 
     #[test]
+    fn wizard_manual_trigger_hold_early_release_and_release_between_targets() {
+        let mut w = Wizard::new();
+        let mut t = 1_000_000u64;
+        w.start(t, AdvanceMode::ManualTrigger);
+        assert_eq!(w.stage(), Stage::Collecting { target_index: 0 });
+        assert!(w.is_waiting_for_trigger());
+
+        let bias_yaw = -2.5_f32;
+
+        // Release trigger first to arm (simulating menu click release)
+        t += 20_000;
+        assert_eq!(w.tick(t, true, angles_deg_to_dir(bias_yaw, 0.0), false, false), WizardEvent::None);
+
+        // Without holding trigger, time passes without advancing
+        for _ in 0..50 {
+            t += 20_000;
+            assert_eq!(w.tick(t, true, angles_deg_to_dir(bias_yaw, 0.0), false, false), WizardEvent::None);
+        }
+        assert_eq!(w.stage(), Stage::Collecting { target_index: 0 });
+        assert_eq!(w.progress(), 0.0);
+
+        // Partial hold (~0.3s) then release early -> resets progress back to 0
+        for _ in 0..15 {
+            t += 20_000;
+            assert_eq!(w.tick(t, true, angles_deg_to_dir(bias_yaw, 0.0), false, true), WizardEvent::None);
+        }
+        assert!(w.progress() > 0.3 && w.progress() < 1.0);
+        t += 20_000;
+        assert_eq!(w.tick(t, true, angles_deg_to_dir(bias_yaw, 0.0), false, false), WizardEvent::None);
+        assert_eq!(w.progress(), 0.0);
+        assert_eq!(w.stage(), Stage::Collecting { target_index: 0 });
+
+        // Complete all 9 targets by holding trigger for ~0.6s each, verifying release is required between targets
+        let mut solved = None;
+        for idx in 0..NUM_TARGETS {
+            assert_eq!(w.stage(), Stage::Collecting { target_index: idx });
+            let [tx, ty] = TARGETS_DEG[idx];
+            let raw_dir = angles_deg_to_dir(tx + bias_yaw, ty);
+
+            // Release trigger first so this target is armed
+            t += 20_000;
+            assert_eq!(w.tick(t, true, raw_dir, false, false), WizardEvent::None);
+
+            for _ in 0..45 {
+                t += 20_000;
+                match w.tick(t, true, raw_dir, false, true) {
+                    WizardEvent::Solved(res) => {
+                        solved = Some(res);
+                        break;
+                    }
+                    WizardEvent::None => {
+                        if w.stage() != (Stage::Collecting { target_index: idx }) {
+                            break;
+                        }
+                    }
+                    other => panic!("unexpected event at target {idx}: {other:?}"),
+                }
+            }
+
+            // Keeping trigger held after advancing must NOT start capturing the next target
+            if idx + 1 < NUM_TARGETS {
+                assert_eq!(w.stage(), Stage::Collecting { target_index: idx + 1 });
+                t += 20_000;
+                assert_eq!(w.tick(t, true, raw_dir, false, true), WizardEvent::None);
+                assert_eq!(w.progress(), 0.0);
+                assert!(w.is_waiting_for_trigger());
+            }
+        }
+
+        let res = solved.expect("manual wizard should solve after 9th target");
+        assert_eq!(w.stage(), Stage::Verify);
+        assert!((res.calibration.yaw_offset_deg + bias_yaw).abs() < 0.05);
+        assert!(res.calibration.pitch_offset_deg.abs() < 0.05);
+        assert!(res.rms_error_deg < 0.05);
+    }
+
+    #[test]
     fn wizard_both_triggers_cancels_after_release() {
         let mut w = Wizard::new();
-        w.start(100_000);
+        w.start(100_000, AdvanceMode::Auto);
         // Trigger still held from menu button click -> ignored
         assert_eq!(w.tick(120_000, true, [0.0, 0.0, -1.0], true, true), WizardEvent::None);
         assert!(w.is_active());
