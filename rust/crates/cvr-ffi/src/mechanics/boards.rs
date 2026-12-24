@@ -239,13 +239,13 @@ pub(super) fn in_menu_cached(player: &Handle) -> Result<Option<bool>, String> {
     get::<bool>(&board, "GetBool", cached_field("UI_System", "IsInMenu")?).map(Some)
 }
 
-/// UI_Scanner.Distance (game metres to the currently scanned object) from the player's cached board.
+/// UI_Scanner.scannerObjectDistance (game metres to the currently scanned object) from the player's cached board.
 pub(super) fn scanner_distance_cached(player: &Handle) -> Result<Option<f32>, String> {
     let board = system_board_cached(player, "UI_Scanner", |b| &mut b.ui_scanner)?;
     if board.is_null() {
         return Ok(None);
     }
-    get::<f32>(&board, "GetFloat", cached_field("UI_Scanner", "Distance")?).map(Some)
+    get::<f32>(&board, "GetFloat", cached_field("UI_Scanner", "scannerObjectDistance")?).map(Some)
 }
 
 /// The UIInteractions board's InteractionChoiceHub (FromVariant(ui:GetVariant(...))), from the player's cached board
